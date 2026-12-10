@@ -1,0 +1,5 @@
+# Copy to environment.local only after reviewing the values.
+HA_LANGUAGE=fr
+HA_VARIANT=fr-BE
+LLM_DESTINATION=local-or-approved-provider
+ALLOW_NON_SENSITIVE_REVIEW_SKIP=false

@@ -1,0 +1,9 @@
+environment.local
+*.env
+exports/
+correspondence/
+trace-local/
+__pycache__/
+build/
+*.egg-info/
+RESUME-SESSION.md
