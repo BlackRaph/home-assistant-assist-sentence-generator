@@ -1,0 +1,28 @@
+{
+  "description": "Exemples synthétiques : ces noms ne représentent pas un inventaire réel.",
+  "name_contexts": [
+    ["sapin", "light"],
+    ["télévision", "media_player"]
+  ],
+  "areas": ["salon"],
+  "floors": [],
+  "cases": [
+    {
+      "sentence": "allume toutes les lumières",
+      "expected_intent": "HassTurnOn",
+      "expected_slots": {"name": "all", "domain": "light"}
+    },
+    {
+      "sentence": "éteins le sapin",
+      "expected_intent": "HassTurnOff"
+    },
+    {
+      "sentence": "quelle température fait-il dans le salon",
+      "expected_intent": "HassClimateGetTemperature"
+    },
+    {
+      "sentence": "coupe le son de la télévision",
+      "expected_intent": "HassMediaPlayerMute"
+    }
+  ]
+}

@@ -75,10 +75,10 @@ Aucun fichier actif n'a été remplacé, rechargé ou testé par action.
 
 | Phrase | Attendu | Vérification |
 | --- | --- | --- |
-| Quelle température fait-il dans le salon | À établir selon les cibles exposées | Non vérifié sur l'instance |
+| Quelle température fait-il dans le salon | `HassClimateGetTemperature` | Aucune correspondance hors ligne avec le contexte synthétique ; non vérifié sur l'instance |
 | Allume salon | `HassTurnOn`, cible éclairage autorisée | Candidats multiples hors ligne ; cible réelle non vérifiée |
-| Éteins le sapin | `HassTurnOff`, cible explicitement autorisée | Non vérifié ; comparer séparément la transcription STT |
-| Coupe le son de la télévision | `HassMediaPlayerMute`, lecteur compatible | Non vérifié sur l'instance |
+| Éteins le sapin | `HassTurnOff` | Correspondance native hors ligne avec un nom synthétique ; cible réelle non vérifiée |
+| Coupe le son de la télévision | `HassMediaPlayerMute` | Correspondance native hors ligne avec un nom synthétique ; lecteur réel non vérifié |
 
 Core 2026.12.1 propose la commande WebSocket de débogage non exécutante
 `conversation/agent/homeassistant/debug`, mais elle n'est pas exposée par

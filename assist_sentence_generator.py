@@ -6,6 +6,7 @@ provide a reviewed, sanitized inventory and proposals explicitly.
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass, field
 import json
 import hashlib
@@ -346,6 +347,12 @@ def generate_french_candidates(
         raise WorkflowError("A complete inventory is required for candidate collision checks")
     if area_names is None or floor_names is None:
         raise WorkflowError("Complete area and floor names are required for collision checks")
+    try:
+        from hassil.util import fold_case, remove_punctuation
+    except ImportError as error:
+        raise WorkflowError("Install the audit extra to normalize Assist names") from error
+    if version("hassil") != "3.13.1":
+        raise WorkflowError("Candidate name normalization requires Hassil 3.13.1")
     items = tuple(inventory)
     intents = set(verified_intents)
     selected = set(selected_switches)
@@ -353,11 +360,11 @@ def generate_french_candidates(
     name_owners: dict[str, set[str]] = {}
 
     def normalized(name: str) -> str:
-        return " ".join(name.casefold().split())
+        return " ".join(fold_case(remove_punctuation(name)).split())
 
     for kind, names in (("area", area_names), ("floor", floor_names)):
         for name in names:
-            if not isinstance(name, str) or not name.strip():
+            if not isinstance(name, str) or not normalized(name):
                 raise WorkflowError(f"Invalid {kind} name")
             name_owners.setdefault(normalized(name), set()).add(kind)
     for item in items:
@@ -375,7 +382,7 @@ def generate_french_candidates(
         if (
             item.get("assist_names_verified") is not True
             or not isinstance(names, (list, tuple))
-            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or any(not isinstance(name, str) or not normalized(name) for name in names)
         ):
             raise WorkflowError(f"Assist names are incomplete or unverified: {entity_id}")
         entities[entity_id] = item
@@ -752,11 +759,9 @@ def export_sentences(
                         f"        out: {_yaml_string(value_out)}",
                     ]
                 )
+    if not grouped:
+        raise WorkflowError("Refusing to export an empty set of proposals")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        backup = destination.with_name(destination.name + ".bak")
-        with destination.open("rb") as source, backup.open("xb") as target:
-            shutil.copyfileobj(source, target)
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -765,7 +770,13 @@ def export_sentences(
         ) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write("\n".join(lines) + "\n")
-        if overwrite:
+        validate_export(temporary_path, language=language)
+        if destination.exists():
+            if not overwrite:
+                raise WorkflowError(f"Refusing to overwrite existing export: {destination}")
+            backup = destination.with_name(destination.name + ".bak")
+            with destination.open("rb") as source, backup.open("xb") as target:
+                shutil.copyfileobj(source, target)
             os.replace(temporary_path, destination)
         else:
             with temporary_path.open("rb") as source, destination.open("xb") as target:
@@ -1039,7 +1050,15 @@ def audit_french_grammar(path: Path) -> tuple[AuditFinding, ...]:
                     block_rules.pop(name, None)
             for sentence in block["sentences"]:
                 if intent in {"HassTurnOn", "HassTurnOff"}:
-                    if fixed_slots.get("domain") == "switch":
+                    domain = fixed_slots.get("domain")
+                    if domain is None:
+                        findings.append(AuditFinding(
+                            "action_domain_unverified", intent, sentence,
+                            "The action has no fixed domain restriction.",
+                        ))
+                    if domain == "switch" or (
+                        isinstance(domain, list) and "switch" in domain
+                    ):
                         findings.append(AuditFinding(
                             "switch_authorization_unverified", intent, sentence,
                             "A switch domain constraint does not authorize individual targets.",
@@ -1106,6 +1125,18 @@ def audit_french_grammar(path: Path) -> tuple[AuditFinding, ...]:
                 collect(parsed.expression, frozenset())
                 if incomplete:
                     continue
+                if (
+                    intent in {"HassTurnOn", "HassTurnOff"}
+                    and fixed_slots.get("name") == "all"
+                    and not {"area", "floor"}.intersection(fixed_slots)
+                    and not {"area", "floor"}.intersection(
+                        reference.slot_name for reference in references
+                    )
+                ):
+                    findings.append(AuditFinding(
+                        "global_scope_unverified", intent, sentence,
+                        "No area or floor limits this all-target action.",
+                    ))
                 for reference in references:
                     if reference.list_name not in known_lists and reference.list_name not in local_lists and not reference.is_inline_range:
                         findings.append(AuditFinding(
@@ -1425,3 +1456,75 @@ def trace_record(
         "inventory_reference": inventory_reference,
         "manually_modified": manually_modified,
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run offline grammar audits or recognition tests without device actions."""
+
+    parser = argparse.ArgumentParser(description="Offline Home Assistant sentence review")
+    commands = parser.add_subparsers(dest="command", required=True)
+    audit_parser = commands.add_parser("audit", help="Audit a French custom sentence file")
+    audit_parser.add_argument("file", type=Path)
+    test_parser = commands.add_parser("test", help="Run offline recognition cases from JSON")
+    test_parser.add_argument("cases", type=Path)
+    test_parser.add_argument("--export", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "audit":
+            findings = audit_french_grammar(args.file)
+            for finding in findings:
+                context = " / ".join(part for part in (finding.intent, finding.sentence) if part)
+                print(f"[{finding.code}] {context}: {finding.detail}")
+            errors = {
+                "syntax", "invalid_hassil_structure", "unknown_rule", "cyclic_rule",
+                "unknown_list", "missing_slot", "missing_target_slot",
+                "unrecognized_slot", "invalid_fixed_slot", "incomplete_audit",
+            }
+            if any(finding.code in errors for finding in findings):
+                return 1
+            return 3 if findings else 0
+
+        payload = json.loads(args.cases.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("cases"), list):
+            raise WorkflowError("Test JSON must contain a cases list")
+        cases = []
+        for item in payload["cases"]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("sentence"), str)
+                or not isinstance(item.get("expected_intent"), str)
+                or not isinstance(item.get("expected_slots", {}), dict)
+            ):
+                raise WorkflowError("Each test needs a sentence, expected_intent and optional expected_slots mapping")
+            cases.append(RecognitionCase(
+                item["sentence"], item["expected_intent"], item.get("expected_slots", {})
+            ))
+        if not cases:
+            raise WorkflowError("At least one recognition test is required")
+        lists: dict[str, list[str]] = {}
+        for key in ("names", "areas", "floors"):
+            values = payload.get(key, [])
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                raise WorkflowError(f"{key} must be a list of strings")
+            lists[key] = values
+        contexts = payload.get("name_contexts", [])
+        if not isinstance(contexts, list) or any(
+            not isinstance(item, list) or len(item) != 2
+            or any(not isinstance(value, str) for value in item)
+            for item in contexts
+        ):
+            raise WorkflowError("name_contexts must contain [name, domain] pairs")
+        results = run_offline_recognition_tests(
+            cases, export_path=args.export, names=lists["names"],
+            name_contexts=[(item[0], item[1]) for item in contexts],
+            areas=lists["areas"], floors=lists["floors"],
+        )
+        print("Offline results only: live recognition, targets and execution are not verified.")
+        print(render_recognition_report(results), end="")
+        return int(any(result.result != "matched_offline" for result in results))
+    except (WorkflowError, OSError, UnicodeError, json.JSONDecodeError) as error:
+        parser.exit(2, f"Error: {error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

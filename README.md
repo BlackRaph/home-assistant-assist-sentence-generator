@@ -184,6 +184,20 @@ python -m unittest discover -s tests -v
 
 Install the `audit` extra before running the complete suite.
 
+For a non-executing review of the local export and the synthetic examples:
+
+```text
+python -m assist_sentence_generator audit export\custom_sentences\fr\assist_fr_be.yaml
+python -m assist_sentence_generator test examples\fr_be_tests.json --export export\custom_sentences\fr\assist_fr_be.yaml
+```
+
+The audit returns exit code 1 for detected structural or slot errors and 3
+when findings are limited to warnings or unverified checks. Such warnings
+do not certify safety.
+The test command returns 1 for unmatched, ambiguous or duplicate cases. Both
+commands return 2 for invalid input. The supplied names are synthetic and
+neither command sends anything to Home Assistant or executes actions.
+
 The tests use synthetic data and cover privacy rejection, local
 anonymization/restoration, scope selection, refresh refusal, incomplete
 inventories, non-overwriting native export, sensitive actions, and diagnostic

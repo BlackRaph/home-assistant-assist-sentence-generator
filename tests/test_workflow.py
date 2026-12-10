@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +36,46 @@ from assist_sentence_generator import (
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_cli_audit_and_offline_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = export_sentences(
+                root, "fr",
+                [SentenceProposal(
+                    "HassTurnOn", ("commande test unique",),
+                    slots={"name": "lampe test", "domain": "light"},
+                )],
+            )
+            cases = root / "cases.json"
+            cases.write_text(json.dumps({
+                "cases": [{
+                    "sentence": "commande test unique",
+                    "expected_intent": "HassTurnOn",
+                    "expected_slots": {"domain": "light"},
+                }],
+            }), encoding="utf-8")
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+            command = [sys.executable, "-m", "assist_sentence_generator"]
+            audit = subprocess.run(
+                command + ["audit", str(path)], capture_output=True,
+                text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(audit.returncode, 3, audit.stderr)
+            self.assertIn("runtime_unverified", audit.stdout)
+            report = subprocess.run(
+                command + ["test", str(cases), "--export", str(path)],
+                capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertIn("matched_offline", report.stdout)
+            cases.write_text('{"cases": []}', encoding="utf-8")
+            invalid = subprocess.run(
+                command + ["test", str(cases)], capture_output=True,
+                text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("At least one", invalid.stderr)
+
     def test_privacy_gate_requires_review_and_rejects_secret(self):
         gate = PrivacyGate("Copilot model")
         report = gate.inspect({"entities": [{"name": "Kitchen", "api_token": "secret"}]})
@@ -137,6 +181,23 @@ class WorkflowTests(unittest.TestCase):
                 verified_intents={"HassTurnOn"}, selected_switches=["switch.a"],
                 area_names=(), floor_names=(),
             )
+
+    def test_candidate_name_collisions_follow_hassil_punctuation_normalization(self):
+        inventory = [
+            {"entity_id": "light.a", "domain": "light",
+             "assist_names": ["lampe bureau"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+            {"entity_id": "switch.a", "domain": "switch",
+             "assist_names": ["lampe, bureau"], "assist_names_verified": True,
+             "exposed": False, "sensitive": False},
+        ]
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True, verified_intents={"HassTurnOn"},
+            area_names=(), floor_names=(),
+        )
+        self.assertFalse(batch.candidates)
+        self.assertTrue(any(entity_id == "light.a" and "Ambiguous" in reason
+                            for entity_id, reason in batch.excluded))
 
     def test_candidate_tests_run_in_memory_without_exporting(self):
         inventory = [{
@@ -270,6 +331,24 @@ class WorkflowTests(unittest.TestCase):
                 export_sentences(root, "fr", original, overwrite=True)
             self.assertEqual(destination.read_bytes(), current)
 
+    def test_invalid_export_neither_overwrites_nor_creates_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = export_sentences(
+                root, "fr", [SentenceProposal("HassTurnOn", ("allume",))]
+            )
+            previous = path.read_bytes()
+            with self.assertRaises(WorkflowError):
+                export_sentences(
+                    root, "fr", [SentenceProposal("HassTurnOn", (" ",))],
+                    overwrite=True,
+                )
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertFalse(path.with_name(path.name + ".bak").exists())
+            with self.assertRaises(WorkflowError):
+                export_sentences(root, "fr", [], filename="empty.yaml")
+            self.assertFalse(path.with_name("empty.yaml").exists())
+
     def test_native_export_preserves_distinct_static_slot_blocks(self):
         proposals = [
             SentenceProposal(
@@ -385,6 +464,24 @@ class WorkflowTests(unittest.TestCase):
             invalid = [finding for finding in findings if finding.code == "invalid_fixed_slot"]
             self.assertEqual(len(invalid), 3)
             self.assertTrue(any(finding.code == "unrecognized_slot" for finding in findings))
+
+    def test_action_audit_flags_unrestricted_mixed_and_global_domains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "actions.yaml"
+            path.write_text(
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n'
+                '      - sentences: ["allume {name}"]\n'
+                '      - sentences: ["active {name}"]\n'
+                '        slots:\n          domain: [light, switch]\n'
+                '      - sentences: ["allume toutes les lumières"]\n'
+                '        slots:\n          name: all\n          domain: light\n',
+                encoding="utf-8",
+            )
+            findings = audit_french_grammar(path)
+            self.assertTrue({
+                "action_domain_unverified", "switch_authorization_unverified",
+                "global_scope_unverified",
+            } <= {finding.code for finding in findings})
 
     def test_french_grammar_audit_detects_missing_and_cyclic_rules(self):
         with tempfile.TemporaryDirectory() as directory:
