@@ -15,7 +15,6 @@ from assist_sentence_generator import (
     anonymize,
     audit_french_grammar,
     candidate_test_cases,
-    choose_exposed_switches,
     approve_destructive_changes,
     build_generation_request,
     compare_proposals,
@@ -105,22 +104,51 @@ class WorkflowTests(unittest.TestCase):
             "light.kitchen",
         )
 
-    def test_switch_selection_is_explicit_and_excludes_unknown_exposure(self):
-        inventory = [
-            {"entity_id": "switch.a", "domain": "switch", "name": "A", "exposed": True},
-            {"entity_id": "switch.b", "domain": "switch", "name": "B", "exposed": True},
-            {"entity_id": "switch.c", "domain": "switch", "name": "C"},
-        ]
-        def choose(*answers):
-            replies = iter(answers)
-            return choose_exposed_switches(
-                inventory, input_fn=lambda _: next(replies), output_fn=lambda _: None
-            )
-        self.assertEqual(choose(""), ())
-        self.assertEqual(choose("all"), ("switch.a", "switch.b"))
-        self.assertEqual(choose("individual", "y", "n"), ("switch.a",))
-        with self.assertRaises(WorkflowError):
-            choose("individual", "maybe")
+    def test_switches_are_always_unsafe_for_candidates_and_exports(self):
+        inventory = [{
+            "entity_id": "switch.a", "domain": "switch", "assist_names": ["prise test"],
+            "assist_names_verified": True, "exposed": True, "sensitive": False,
+        }]
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True,
+            verified_intents={"HassTurnOn", "HassTurnOff"},
+            area_names=(), floor_names=(),
+        )
+        self.assertFalse(batch.candidates)
+        self.assertEqual(
+            batch.excluded,
+            (("switch.a", "Switch domain is always treated as unsafe"),),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(WorkflowError, "unsafe"):
+                export_sentences(
+                    Path(directory), "fr",
+                    [SentenceProposal(
+                        "HassTurnOn", ("allume {name}",), slots={"domain": "switch"},
+                    )],
+                )
+
+    def test_export_requires_fixed_safe_domains_for_action_intents(self):
+        unsafe_proposals = (
+            SentenceProposal("HassTurnOn", ("active {name}",)),
+            SentenceProposal(
+                "HassTurnOff", ("éteins {name}",), slots={"domain": "switch"},
+            ),
+            SentenceProposal(
+                "HassTurnOn", ("active {name}",), slots={"domain": "scene"},
+            ),
+            SentenceProposal(
+                "HassLightSet", ("règle {name}",), slots={"domain": "fan"},
+            ),
+            SentenceProposal(
+                "HassFanSetSpeed", ("règle {name}",), slots={"domain": "light"},
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for proposal in unsafe_proposals:
+                with self.subTest(intent=proposal.intent, slots=dict(proposal.slots)):
+                    with self.assertRaises(WorkflowError):
+                        export_sentences(Path(directory), "fr", [proposal])
 
     def test_candidate_generation_is_exposure_and_switch_bounded(self):
         inventory = [
@@ -141,15 +169,11 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual({candidate.entity_id for candidate in batch.candidates},
                          {"light.a", "climate.a"})
+        self.assertTrue(any(
+            entity_id == "switch.a" and "unsafe" in reason
+            for entity_id, reason in batch.excluded
+        ))
         self.assertTrue(any(entity_id == "sensor.a" for entity_id, _ in batch.excluded))
-        selected = generate_french_candidates(
-            inventory, inventory_complete=True, verified_intents=intents,
-            selected_switches=["switch.a"], area_names=(), floor_names=(),
-        )
-        self.assertIn("switch.a", {candidate.entity_id for candidate in selected.candidates})
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaises(WorkflowError):
-                export_sentences(Path(directory), "fr", [selected.candidates[0].proposal])
         with self.assertRaises(WorkflowError):
             generate_french_candidates(inventory, inventory_complete=False, verified_intents=intents,
                                        area_names=(), floor_names=())
@@ -175,12 +199,76 @@ class WorkflowTests(unittest.TestCase):
                             for entity_id, reason in batch.excluded))
         self.assertTrue(any(entity_id == "media_player.a" and "Capabilities" in reason
                             for entity_id, reason in batch.excluded))
-        with self.assertRaises(WorkflowError):
-            generate_french_candidates(
-                inventory, inventory_complete=True,
-                verified_intents={"HassTurnOn"}, selected_switches=["switch.a"],
-                area_names=(), floor_names=(),
-            )
+
+    def test_candidate_generation_covers_verified_safe_domains(self):
+        inventory = [
+            {"entity_id": "sensor.a", "domain": "sensor",
+             "assist_names": ["capteur test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+            {"entity_id": "binary_sensor.a", "domain": "binary_sensor",
+             "assist_names": ["détecteur test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+            {"entity_id": "light.a", "domain": "light",
+             "assist_names": ["lampe test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False, "capabilities_verified": True,
+             "capabilities": ["brightness", "color"]},
+            {"entity_id": "climate.a", "domain": "climate",
+             "assist_names": ["thermostat test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False, "capabilities_verified": True,
+             "capabilities": ["target_temperature"]},
+            {"entity_id": "fan.a", "domain": "fan",
+             "assist_names": ["ventilateur test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False, "capabilities_verified": True,
+             "capabilities": ["percentage"]},
+            {"entity_id": "media_player.a", "domain": "media_player",
+             "assist_names": ["lecteur test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False, "capabilities_verified": True,
+             "capabilities": [
+                 "pause", "unpause", "volume_mute", "volume_step",
+                 "next", "previous", "volume_level",
+             ]},
+            {"entity_id": "vacuum.a", "domain": "vacuum",
+             "assist_names": ["aspirateur test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False, "capabilities_verified": True,
+             "capabilities": ["start", "return_to_base"]},
+            {"entity_id": "scene.a", "domain": "scene",
+             "assist_names": ["scène test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+            {"entity_id": "todo.a", "domain": "todo",
+             "assist_names": ["liste test"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+        ]
+        intents = {
+            "HassGetState", "HassTurnOn", "HassTurnOff", "HassLightSet",
+            "HassClimateSetTemperature", "HassFanSetSpeed", "HassMediaPause",
+            "HassMediaUnpause", "HassMediaPlayerMute", "HassMediaPlayerUnmute",
+            "HassSetVolumeRelative", "HassMediaNext", "HassMediaPrevious",
+            "HassSetVolume", "HassVacuumStart", "HassVacuumReturnToBase",
+        }
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True, verified_intents=intents,
+            area_names=(), floor_names=(),
+        )
+        candidate_domains = {
+            candidate.entity_id.partition(".")[0] for candidate in batch.candidates
+        }
+        self.assertEqual(
+            candidate_domains,
+            {"sensor", "binary_sensor", "light", "climate", "fan", "media_player", "vacuum"},
+        )
+        self.assertTrue(any(entity_id == "scene.a" for entity_id, _ in batch.excluded))
+        self.assertTrue(any(entity_id == "todo.a" for entity_id, _ in batch.excluded))
+        results = run_offline_recognition_tests(
+            candidate_test_cases(batch.candidates), candidates=batch.candidates,
+        )
+        self.assertTrue(results)
+        self.assertTrue(
+            all(result.result == "matched_offline" for result in results),
+            "\n".join(
+                f"{result.result}: {result.sentence} -> {result.obtained}"
+                for result in results if result.result != "matched_offline"
+            ),
+        )
 
     def test_candidate_name_collisions_follow_hassil_punctuation_normalization(self):
         inventory = [
@@ -307,7 +395,9 @@ class WorkflowTests(unittest.TestCase):
             )
 
     def test_native_export_does_not_overwrite(self):
-        proposals = [SentenceProposal("HassTurnOn", ("allume la lumière",))]
+        proposals = [SentenceProposal(
+            "HassTurnOn", ("allume la lumière",), slots={"domain": "light"},
+        )]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             destination = export_sentences(root, "fr", proposals)
@@ -319,8 +409,12 @@ class WorkflowTests(unittest.TestCase):
     def test_overwrite_creates_backup_and_refuses_to_replace_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            original = [SentenceProposal("HassTurnOn", ("allume",))]
-            new = [SentenceProposal("HassTurnOff", ("éteins",))]
+            original = [SentenceProposal(
+                "HassTurnOn", ("allume",), slots={"domain": "light"},
+            )]
+            new = [SentenceProposal(
+                "HassTurnOff", ("éteins",), slots={"domain": "light"},
+            )]
             destination = export_sentences(root, "fr", original)
             previous = destination.read_bytes()
             export_sentences(root, "fr", new, overwrite=True)
@@ -335,12 +429,16 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = export_sentences(
-                root, "fr", [SentenceProposal("HassTurnOn", ("allume",))]
+                root, "fr", [SentenceProposal(
+                    "HassTurnOn", ("allume",), slots={"domain": "light"},
+                )]
             )
             previous = path.read_bytes()
             with self.assertRaises(WorkflowError):
                 export_sentences(
-                    root, "fr", [SentenceProposal("HassTurnOn", (" ",))],
+                    root, "fr", [SentenceProposal(
+                        "HassTurnOn", (" ",), slots={"domain": "light"},
+                    )],
                     overwrite=True,
                 )
             self.assertEqual(path.read_bytes(), previous)
@@ -358,8 +456,8 @@ class WorkflowTests(unittest.TestCase):
             ),
             SentenceProposal(
                 "HassTurnOn",
-                ("active la scène {name}",),
-                slots={"domain": "scene"},
+                ("fais tourner {name}",),
+                slots={"domain": "fan"},
             ),
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -367,7 +465,7 @@ class WorkflowTests(unittest.TestCase):
             content = destination.read_text(encoding="utf-8")
             self.assertEqual(content.count("      - sentences:"), 2)
             self.assertIn('        slots:\n          domain: "light"', content)
-            self.assertIn('        slots:\n          domain: "scene"', content)
+            self.assertIn('        slots:\n          domain: "fan"', content)
             validate_export(destination, language="fr")
 
     def test_yaml_escaping_preserves_quotes_and_newlines(self):
@@ -375,7 +473,10 @@ class WorkflowTests(unittest.TestCase):
             destination = export_sentences(
                 Path(directory),
                 "fr",
-                [SentenceProposal("HassTurnOn", ('dit "bonjour"\nmaintenant',))],
+                [SentenceProposal(
+                    "HassTurnOn", ('dit "bonjour"\nmaintenant',),
+                    slots={"domain": "light"},
+                )],
             )
             content = destination.read_text(encoding="utf-8")
             self.assertIn(r'\"bonjour\"\n', content)
@@ -387,7 +488,9 @@ class WorkflowTests(unittest.TestCase):
             destination = export_sentences(
                 root,
                 "fr",
-                [SentenceProposal("HassTurnOn", ('dit "bonjour"',))],
+                [SentenceProposal(
+                    "HassTurnOn", ('dit "bonjour"',), slots={"domain": "light"},
+                )],
             )
             validate_export(destination, language="fr")
             correspondence = root / "private" / "correspondence.json"
@@ -441,8 +544,12 @@ class WorkflowTests(unittest.TestCase):
                         "mets {name} à {missing:temperature}",
                         "mets (la température",
                     )),
-                    SentenceProposal("HassTurnOn", ("allume {name}",)),
-                    SentenceProposal("HassTurnOff", ("allume {name}",)),
+                    SentenceProposal(
+                        "HassTurnOn", ("allume {name}",), slots={"domain": "light"},
+                    ),
+                    SentenceProposal(
+                        "HassTurnOff", ("allume {name}",), slots={"domain": "light"},
+                    ),
                 ],
             )
             findings = audit_french_grammar(path)
@@ -451,14 +558,16 @@ class WorkflowTests(unittest.TestCase):
 
     def test_french_grammar_audit_checks_fixed_slot_types_and_domains(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = export_sentences(
-                Path(directory), "fr",
-                [
-                    SentenceProposal("HassFanSetSpeed", ("règle {name}",),
-                                     slots={"domain": "light", "percentage": "200"}),
-                    SentenceProposal("HassClimateSetTemperature", ("mets {name}",),
-                                     slots={"temperature": "froid", "unexpected": "x"}),
-                ],
+            path = Path(directory) / "actions.yaml"
+            path.write_text(
+                'language: fr\nintents:\n'
+                '  HassFanSetSpeed:\n    data:\n'
+                '      - sentences: ["règle {name}"]\n'
+                '        slots:\n          domain: light\n          percentage: "200"\n'
+                '  HassClimateSetTemperature:\n    data:\n'
+                '      - sentences: ["mets {name}"]\n'
+                '        slots:\n          temperature: froid\n          unexpected: x\n',
+                encoding="utf-8",
             )
             findings = audit_french_grammar(path)
             invalid = [finding for finding in findings if finding.code == "invalid_fixed_slot"]
@@ -473,15 +582,52 @@ class WorkflowTests(unittest.TestCase):
                 '      - sentences: ["allume {name}"]\n'
                 '      - sentences: ["active {name}"]\n'
                 '        slots:\n          domain: [light, switch]\n'
+                '      - sentences: ["active la scène {name}"]\n'
+                '        slots:\n          domain: scene\n'
                 '      - sentences: ["allume toutes les lumières"]\n'
                 '        slots:\n          name: all\n          domain: light\n',
                 encoding="utf-8",
             )
             findings = audit_french_grammar(path)
             self.assertTrue({
-                "action_domain_unverified", "switch_authorization_unverified",
-                "global_scope_unverified",
+                "action_domain_unverified", "unsafe_switch_action",
+                "unsafe_scene_action", "global_scope_unverified",
             } <= {finding.code for finding in findings})
+
+    def test_action_audit_requires_domain_for_light_and_fan_controls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "actions.yaml"
+            path.write_text(
+                'language: fr\nintents:\n  HassLightSet:\n    data:\n'
+                '      - sentences: ["attribue {color} à {name}"]\n'
+                '  HassFanSetSpeed:\n    data:\n'
+                '      - sentences: ["fixe {name} à {fan_speed:percentage} pour cent"]\n'
+                '        slots:\n          domain: light\n',
+                encoding="utf-8",
+            )
+            findings = audit_french_grammar(path)
+            unverified = [
+                finding for finding in findings
+                if finding.code == "action_domain_unverified"
+            ]
+            self.assertEqual({finding.intent for finding in unverified},
+                             {"HassLightSet", "HassFanSetSpeed"})
+
+    def test_cli_audit_fails_on_exact_native_duplicate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [SentenceProposal(
+                    "HassMediaPause", ("pause",), slots={"name": "lecteur test"},
+                )],
+            )
+            env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+            result = subprocess.run(
+                [sys.executable, "-m", "assist_sentence_generator", "audit", str(path)],
+                capture_output=True, text=True, encoding="utf-8", env=env, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("native_duplicate", result.stdout)
 
     def test_french_grammar_audit_detects_missing_and_cyclic_rules(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -556,12 +702,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_offline_recognition_reports_native_duplicate_without_slot_difference(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = export_sentences(
-                Path(directory), "fr",
-                [SentenceProposal(
-                    "HassTurnOn", ("allume lampe test",),
-                    slots={"name": "lampe test"},
-                )],
+            path = Path(directory) / "legacy.yaml"
+            path.write_text(
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n'
+                '      - sentences: ["allume lampe test"]\n'
+                '        slots:\n          name: "lampe test"\n',
+                encoding="utf-8",
             )
             result = run_offline_recognition_tests(
                 [RecognitionCase("allume lampe test", "HassTurnOn")],
@@ -755,7 +901,9 @@ class WorkflowTests(unittest.TestCase):
         destination = export_sentences(
             Path(tempfile.mkdtemp()),
             "en",
-            [SentenceProposal("HassTurnOn", ("turn on",))],
+            [SentenceProposal(
+                "HassTurnOn", ("turn on",), slots={"domain": "light"},
+            )],
             supported_languages=("fr", "en"),
         )
         self.assertTrue(destination.is_file())

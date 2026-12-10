@@ -52,6 +52,17 @@ preserved in separate data blocks, so a sentence can constrain an intent to
 a domain without merging it with less restricted sentences for the same
 intent.
 
+Generic domain-level templates can use `{name}` and a fixed domain slot
+without an entity inventory. They remain drafts: they do not prove that any
+matching entity is exposed to Assist or that a phrase resolves uniquely.
+Entity-specific candidates use a separate, stricter workflow and require a
+complete reviewed inventory.
+
+Generation should add useful coverage, not maximize sentence count. The French
+native catalog already recognizes many common formulations; duplicating them
+can create ambiguity rather than improve coverage. Keep only novel phrases
+after offline recognition, and treat ambiguity as a review finding.
+
 ## LLM adapter contract
 
 `build_generation_request` is the boundary for a future LLM adapter. It can
@@ -68,13 +79,15 @@ adapter cannot alter the reviewed data in place.
 its output. No provider SDK, MCP transport, or network credential is embedded
 in this repository; the VS Code/Copilot host must supply the adapter.
 
-`generate_french_candidates` also proposes a small, deterministic set for
-lights, selected switches, sensors, compatible thermostats and media players.
-It requires a complete inventory with verified Assist names for every entity;
-each candidate additionally needs verified exposure, a non-sensitive effect,
-a verified native intent and, when relevant, verified capabilities. Areas,
-floors and other entity names are checked for exact name collisions. Switches
-must be selected explicitly for each call. Exclusions are returned with
+`generate_french_candidates` proposes entity-specific candidates for lights,
+sensors, binary sensors, fans, compatible thermostats, media players and
+vacuum cleaners. It requires a complete inventory with verified Assist names
+for every entity; each candidate additionally needs verified exposure, a
+non-sensitive effect, a verified native intent and, when relevant, verified
+capabilities. Areas, floors and other entity names are checked for exact name
+collisions. All switches are unsafe and excluded, even when exposed. Scenes
+are excluded because their effects may include unsafe devices; to-do actions
+need a separately reviewed item inventory. Exclusions are returned with
 reasons. These are **review-only previews**: semantic collisions, live
 resolution and execution are not established, and the exporter refuses
 candidate proposals directly.
@@ -83,16 +96,14 @@ For example, after a trusted host has supplied a complete verified inventory:
 
 ```python
 from assist_sentence_generator import (
-    candidate_test_cases, choose_exposed_switches, generate_french_candidates,
+    candidate_test_cases, generate_french_candidates,
     render_recognition_report, run_offline_recognition_tests,
 )
 
-selected = choose_exposed_switches(inventory)
 batch = generate_french_candidates(
     inventory,
     inventory_complete=True,
     verified_intents=loaded_native_intents,
-    selected_switches=selected,
     area_names=verified_area_names,
     floor_names=verified_floor_names,
 )
@@ -109,11 +120,12 @@ print(render_recognition_report(results))
 The host must supply all variables above from authoritative, reviewed
 sources. Every inventory item needs `entity_id`, `domain`, `assist_names`
 (including aliases) and `assist_names_verified`; candidate targets additionally
-need `exposed: True` and `sensitive: False`. Thermostats and media players
-also require `capabilities_verified: True` and a `capabilities` list. All
-area and floor names and aliases must be provided for collision checking.
-Do not set `inventory_complete=True` when any of these facts is unknown.
-The inventory and report may contain private names and should remain local.
+need `exposed: True` and `sensitive: False`. Climate, media-player and vacuum
+candidates require `capabilities_verified: True` and a `capabilities` list;
+advanced light/fan controls are emitted only for verified capabilities.
+Area and floor names and aliases must be provided for collision checking.
+Do not set `inventory_complete=True` when any of these facts is unknown. The
+inventory and report may contain private names and should remain local.
 
 The first supported variant is Belgian French (`fr-BE`); Home Assistant's
 native path uses the language code `fr`.
@@ -154,10 +166,13 @@ inventory; the module does not infer aliases or Assist exposure.
 `audit_french_grammar` optionally parses templates with Hassil, compares
 identical templates with the installed French catalog and checks the
 documented Core 2026.12.1 slots for the intents in the existing export. It
-reports missing slots, unknown lists, invalid fixed values and group/switch
-risks. Other slot schemas are explicitly unverified. It does not prove that
-handlers are loaded, every slot is valid, exposure is known, or semantically
-overlapping sentences do not exist. Its findings include these limitations.
+reports exact native duplicates, missing slots, unknown lists, invalid fixed
+values, unrestricted/mismatched action domains, unsafe switch actions, and
+unverified scene actions, and group-scope review warnings. Light and fan
+controls must be fixed to their matching domains. Other slot schemas are
+explicitly unverified. The audit does not prove that handlers are loaded,
+every slot is valid, exposure is
+known, or semantically overlapping sentences do not exist.
 
 `run_offline_recognition_tests` compares French native grammar with an
 optional custom export and `render_recognition_report` produces a
@@ -187,13 +202,13 @@ Install the `audit` extra before running the complete suite.
 For a non-executing review of the local export and the synthetic examples:
 
 ```text
-python -m assist_sentence_generator audit export\custom_sentences\fr\assist_fr_be.yaml
-python -m assist_sentence_generator test examples\fr_be_tests.json --export export\custom_sentences\fr\assist_fr_be.yaml
+python -m assist_sentence_generator audit export\custom_sentences\fr\assist+fr+be.yaml
+python -m assist_sentence_generator test examples\fr_be_tests.json --export export\custom_sentences\fr\assist+fr+be.yaml
 ```
 
-The audit returns exit code 1 for detected structural or slot errors and 3
-when findings are limited to warnings or unverified checks. Such warnings
-do not certify safety.
+The audit returns exit code 1 for detected structural, slot, unsafe-action,
+domain, or exact-duplicate errors and 3 when findings are limited to warnings
+or unverified checks. Such warnings do not certify safety.
 The test command returns 1 for unmatched, ambiguous or duplicate cases. Both
 commands return 2 for invalid input. The supplied names are synthetic and
 neither command sends anything to Home Assistant or executes actions.
@@ -230,12 +245,16 @@ The last rows are not treated as successful results. See
 - MCP capabilities and Assist exposure are not inferred from entity
   visibility. Exposure must be verified by an authorized means and is never
   changed automatically.
-- `choose_exposed_switches` offers individual, all or no selection with an
-  empty default. It excludes unknown or unexposed switches and does not
-  itself authorize a target or generate commands. The library does not collect
-  a complete installation, and its candidate generator does not certify
-  targeting or resolve semantic collisions. Review actual targets and the
-  active configuration before using any candidate.
+- Switches are always excluded from generated command candidates; unscoped
+  turn-on/off actions, switch actions and unverified scene actions cannot be
+  exported. The library does not collect a complete installation, and its
+  candidate generator does not certify targeting or resolve semantic
+  collisions. Review actual targets and the active configuration before
+  using any candidate.
+- Candidate support is intentionally finite. Scenes remain excluded because
+  their effects are not inspected; to-do changes need reviewed list-item
+  values. Other domains are reported as unsupported rather than silently
+  treated as covered.
 - Native intents are preferred, but this module does not claim that a
   particular intent or slot is available on a user's Home Assistant version.
 - `intent_script` generation is outside the default path. Targets must be

@@ -19,7 +19,7 @@ import re
 import shutil
 import tempfile
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping, Protocol
 
 import yaml
 
@@ -220,60 +220,6 @@ def select_inventory(
     return selected
 
 
-def choose_exposed_switches(
-    inventory: Iterable[Mapping[str, Any]],
-    *,
-    input_fn: Callable[[str], str] = input,
-    output_fn: Callable[[str], None] = print,
-) -> tuple[str, ...]:
-    """Select switches for review; selection does not authorize an export."""
-
-    candidates: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    excluded = 0
-    for item in inventory:
-        if item.get("domain") != "switch":
-            continue
-        entity_id = item.get("entity_id")
-        if not isinstance(entity_id, str) or not ENTITY_ID_RE.fullmatch(entity_id) or not entity_id.startswith("switch."):
-            raise WorkflowError("A switch has an invalid entity_id")
-        if entity_id in seen:
-            raise WorkflowError(f"Duplicate switch in inventory: {entity_id}")
-        seen.add(entity_id)
-        if item.get("exposed") is not True:
-            excluded += 1
-            continue
-        name = item.get("name")
-        if name is not None and not isinstance(name, str):
-            raise WorkflowError(f"Invalid switch name: {entity_id}")
-        candidates.append((entity_id, name or entity_id))
-    candidates.sort()
-    if excluded:
-        output_fn(f"{excluded} switch(es) excluded: exposure is false or unknown.")
-    if not candidates:
-        output_fn("No switches with verified Assist exposure are available.")
-        return ()
-    output_fn("Select exposed switches for review; no command is created or executed.")
-    for entity_id, name in candidates:
-        output_fn(f"- {name} ({entity_id})")
-    choice = input_fn("Select [none/all/individual] (default none): ").strip().casefold()
-    if choice in {"", "none"}:
-        return ()
-    if choice == "all":
-        return tuple(entity_id for entity_id, _ in candidates)
-    if choice != "individual":
-        raise WorkflowError(f"Invalid switch selection: {choice}")
-    selected: list[str] = []
-    for entity_id, name in candidates:
-        answer = input_fn(f"Select {name} ({entity_id})? [y/N]: ").strip().casefold()
-        if answer in {"", "n", "no"}:
-            continue
-        if answer not in {"y", "yes"}:
-            raise WorkflowError(f"Invalid response for {entity_id}: {answer}")
-        selected.append(entity_id)
-    return tuple(selected)
-
-
 @dataclass(frozen=True)
 class SentenceList:
     """A reviewed Home Assistant sentence list used by a slot."""
@@ -333,7 +279,6 @@ def generate_french_candidates(
     *,
     inventory_complete: bool,
     verified_intents: Iterable[str],
-    selected_switches: Iterable[str] = (),
     area_names: Iterable[str] | None = None,
     floor_names: Iterable[str] | None = None,
 ) -> CandidateBatch:
@@ -355,7 +300,6 @@ def generate_french_candidates(
         raise WorkflowError("Candidate name normalization requires Hassil 3.13.1")
     items = tuple(inventory)
     intents = set(verified_intents)
-    selected = set(selected_switches)
     entities: dict[str, Mapping[str, Any]] = {}
     name_owners: dict[str, set[str]] = {}
 
@@ -388,30 +332,48 @@ def generate_french_candidates(
         entities[entity_id] = item
         for name in names:
             name_owners.setdefault(normalized(name), set()).add(entity_id)
-    for entity_id in selected:
-        item = entities.get(entity_id)
-        if (
-            item is None
-            or item["domain"] != "switch"
-            or item.get("exposed") is not True
-            or item.get("sensitive") is not False
-        ):
-            raise WorkflowError(f"Selected switch is unavailable or not verified safe: {entity_id}")
 
     candidates: list[SentenceCandidate] = []
     excluded: list[tuple[str, str]] = []
+
+    def verified_capabilities(item: Mapping[str, Any]) -> set[str] | None:
+        capabilities = item.get("capabilities")
+        if (
+            item.get("capabilities_verified") is not True
+            or not isinstance(capabilities, (list, tuple))
+            or any(not isinstance(capability, str) for capability in capabilities)
+        ):
+            return None
+        return set(capabilities)
+
     for entity_id, item in sorted(entities.items()):
         domain = item["domain"]
-        if domain not in {"light", "switch", "sensor", "climate", "media_player"}:
+        if domain == "switch":
+            excluded.append((entity_id, "Switch domain is always treated as unsafe"))
+            continue
+        if domain == "scene":
+            excluded.append((
+                entity_id,
+                "Scene effects are unverified and may include unsafe switch actions",
+            ))
+            continue
+        if domain == "todo":
+            excluded.append((
+                entity_id,
+                "To-do item values require a separate reviewed list inventory",
+            ))
+            continue
+        if domain not in {
+            "light", "sensor", "binary_sensor", "climate", "fan",
+            "media_player", "vacuum",
+        }:
+            excluded.append((entity_id, f"No verified candidate rules for domain: {domain}"))
             continue
         if item.get("exposed") is not True:
             excluded.append((entity_id, "Assist exposure is false or unknown"))
             continue
         if item.get("sensitive") is not False:
             excluded.append((entity_id, "Sensitive effect is true or unknown"))
-            continue
-        if domain == "switch" and entity_id not in selected:
-            excluded.append((entity_id, "Switch was not explicitly selected"))
             continue
         names = item["assist_names"]
         if not names:
@@ -427,40 +389,120 @@ def generate_french_candidates(
             continue
 
         specs: list[tuple[str, str, dict[str, str]]] = []
-        if domain in {"light", "switch"}:
+        if domain == "light":
             slots = {"name": name, "domain": domain}
             specs = [
-                ("HassTurnOn", f"mets {name} en route", slots),
-                ("HassTurnOff", f"coupe {name}", slots),
+                ("HassTurnOn", f"allume-moi {name}", slots),
+                ("HassTurnOff", f"éteins-moi {name}", slots),
             ]
-        elif domain == "sensor":
+            capabilities = verified_capabilities(item)
+            if capabilities is not None:
+                if "brightness" in capabilities:
+                    specs.append((
+                        "HassLightSet",
+                        f"hausse l'intensité lumineuse de {name} à {{brightness}} pour cent",
+                        slots,
+                    ))
+                if "color" in capabilities:
+                    specs.append((
+                        "HassLightSet",
+                        f"attribue la couleur {{color}} à {name}",
+                        slots,
+                    ))
+        elif domain in {"sensor", "binary_sensor"}:
             specs = [(
-                "HassGetState", f"quelle est la valeur de {name}",
+                "HassGetState",
+                (
+                    f"donne-moi la mesure de {name}"
+                    if domain == "sensor"
+                    else f"donne-moi l'état du capteur {name}"
+                ),
                 {"name": name, "domain": domain},
             )]
-        else:
-            capabilities = item.get("capabilities")
-            if (
-                item.get("capabilities_verified") is not True
-                or not isinstance(capabilities, (list, tuple))
-                or any(not isinstance(capability, str) for capability in capabilities)
-            ):
+        elif domain == "fan":
+            slots = {"name": name, "domain": domain}
+            specs = [
+                ("HassTurnOn", f"fais tourner {name}", slots),
+                ("HassTurnOff", f"mets {name} à l'arrêt", slots),
+            ]
+            capabilities = verified_capabilities(item)
+            if capabilities is not None and "percentage" in capabilities:
+                specs.append((
+                    "HassFanSetSpeed",
+                    f"fixe la vitesse de {name} à {{fan_speed:percentage}} pour cent",
+                    slots,
+                ))
+        elif domain in {"climate", "media_player", "vacuum"}:
+            capabilities = verified_capabilities(item)
+            if capabilities is None:
                 excluded.append((entity_id, "Capabilities are incomplete or unverified"))
                 continue
             if domain == "climate" and "target_temperature" in capabilities:
                 specs.append((
-                    "HassClimateSetTemperature", f"mets {name} à {{temperature}} degrés",
+                    "HassClimateSetTemperature",
+                    f"fixe la consigne de {name} à {{temperature}} degrés",
                     {"name": name},
                 ))
             if domain == "media_player":
                 if "pause" in capabilities:
-                    specs.append(("HassMediaPause", f"mets {name} en pause", {"name": name}))
+                    specs.append((
+                        "HassMediaPause",
+                        f"suspends la diffusion sur {name}",
+                        {"name": name, "domain": domain},
+                    ))
+                if "unpause" in capabilities:
+                    specs.append((
+                        "HassMediaUnpause",
+                        f"relance la diffusion de {name}",
+                        {"name": name, "domain": domain},
+                    ))
                 if "volume_mute" in capabilities:
-                    specs.append(("HassMediaPlayerMute", f"coupe le son de {name}", {"name": name}))
+                    specs.append((
+                        "HassMediaPlayerMute",
+                        f"coupe le son sur {name}",
+                        {"name": name, "domain": domain},
+                    ))
+                    specs.append((
+                        "HassMediaPlayerUnmute",
+                        f"remets le son sur {name}",
+                        {"name": name, "domain": domain},
+                    ))
                 if "volume_step" in capabilities:
                     specs.append((
-                        "HassSetVolumeRelative", f"monte le son de {name}",
+                        "HassSetVolumeRelative",
+                        f"hausse le son de {name}",
                         {"name": name, "volume_step": "up"},
+                    ))
+                if "next" in capabilities:
+                    specs.append((
+                        "HassMediaNext",
+                        f"saute au titre suivant sur {name}",
+                        {"name": name, "domain": domain},
+                    ))
+                if "previous" in capabilities:
+                    specs.append((
+                        "HassMediaPrevious",
+                        f"retourne au titre précédent sur {name}",
+                        {"name": name, "domain": domain},
+                    ))
+                if "volume_level" in capabilities:
+                    specs.append((
+                        "HassSetVolume",
+                        f"ajuste le niveau sonore de {name} à {{volume:volume_level}} pour cent",
+                        {"name": name, "domain": domain},
+                    ))
+            if domain == "vacuum":
+                if "start" in capabilities:
+                    specs.append((
+                        "HassVacuumStart",
+                        f"lance le nettoyage avec {name}",
+                        {"name": name, "domain": domain},
+                    ))
+                if "return_to_base" in capabilities:
+                    specs.append((
+                        "HassVacuumReturnToBase",
+                        f"ramène {name} à sa base",
+                        {"name": name, "domain": domain},
                     ))
             if not specs:
                 excluded.append((entity_id, "No verified supported capability"))
@@ -725,6 +767,22 @@ def export_sentences(
             raise WorkflowError("Review-only candidates cannot be exported directly")
         if proposal.sensitive:
             raise WorkflowError(f"Sensitive action excluded by default: {proposal.intent}")
+        if proposal.intent in {"HassTurnOn", "HassTurnOff"}:
+            domain = proposal.slots.get("domain")
+            if not domain:
+                raise WorkflowError(
+                    "Turn-on/off actions require a fixed domain to prevent unsafe targeting"
+                )
+            if domain in {"switch", "scene"}:
+                raise WorkflowError(
+                    f"Actions for domain {domain!r} are unsafe and cannot be exported"
+                )
+        elif proposal.intent in {"HassLightSet", "HassFanSetSpeed"}:
+            required_domain = "light" if proposal.intent == "HassLightSet" else "fan"
+            if proposal.slots.get("domain") != required_domain:
+                raise WorkflowError(
+                    f"{proposal.intent} actions must be restricted to domain {required_domain!r}"
+                )
         if not proposal.sentences:
             raise WorkflowError(f"Proposal has no sentences: {proposal.intent}")
         slot_key = tuple(proposal.slots.items())
@@ -1060,13 +1118,27 @@ def audit_french_grammar(path: Path) -> tuple[AuditFinding, ...]:
                         isinstance(domain, list) and "switch" in domain
                     ):
                         findings.append(AuditFinding(
-                            "switch_authorization_unverified", intent, sentence,
-                            "A switch domain constraint does not authorize individual targets.",
+                            "unsafe_switch_action", intent, sentence,
+                            "Switch actions are prohibited by the project policy.",
+                        ))
+                    if domain == "scene" or (
+                        isinstance(domain, list) and "scene" in domain
+                    ):
+                        findings.append(AuditFinding(
+                            "unsafe_scene_action", intent, sentence,
+                            "Scene effects are unverified and may include unsafe devices.",
                         ))
                     if fixed_slots.get("name") == "all":
                         findings.append(AuditFinding(
                             "group_scope_unverified", intent, sentence,
                             "The all-target scope requires explicit review.",
+                        ))
+                elif intent in {"HassLightSet", "HassFanSetSpeed"}:
+                    required_domain = "light" if intent == "HassLightSet" else "fan"
+                    if fixed_slots.get("domain") != required_domain:
+                        findings.append(AuditFinding(
+                            "action_domain_unverified", intent, sentence,
+                            f"The action must be restricted to domain {required_domain!r}.",
                         ))
                 normalized = " ".join(sentence.casefold().split())
                 if normalized in seen:
@@ -1299,6 +1371,17 @@ def candidate_test_cases(candidates: Iterable[SentenceCandidate]) -> tuple[Recog
             if "{temperature}" in sentence:
                 sentence = sentence.replace("{temperature}", "20")
                 expected_slots["temperature"] = 20
+            if "{brightness}" in sentence:
+                sentence = sentence.replace("{brightness}", "50")
+                expected_slots["brightness"] = 50
+            if "{color}" in sentence:
+                sentence = sentence.replace("{color}", "rouge")
+                expected_slots["color"] = "red"
+            for slot in ("fan_speed:percentage", "volume:volume_level"):
+                placeholder = "{" + slot + "}"
+                if placeholder in sentence:
+                    sentence = sentence.replace(placeholder, "50")
+                    expected_slots[slot.partition(":")[2]] = 50
             if re.search(r"[{}\[\]<>|()]", sentence):
                 raise WorkflowError(f"No concrete test value for candidate template: {template}")
             cases.append(RecognitionCase(sentence, proposal.intent, expected_slots))
@@ -1479,6 +1562,8 @@ def main(argv: list[str] | None = None) -> int:
                 "syntax", "invalid_hassil_structure", "unknown_rule", "cyclic_rule",
                 "unknown_list", "missing_slot", "missing_target_slot",
                 "unrecognized_slot", "invalid_fixed_slot", "incomplete_audit",
+                "action_domain_unverified", "unsafe_switch_action", "native_duplicate",
+                "unsafe_scene_action",
             }
             if any(finding.code in errors for finding in findings):
                 return 1

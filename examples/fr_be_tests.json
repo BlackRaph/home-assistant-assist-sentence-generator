@@ -1,28 +1,31 @@
 {
   "description": "Exemples synthétiques : ces noms ne représentent pas un inventaire réel.",
   "name_contexts": [
+    ["lampe test", "light"],
     ["sapin", "light"],
-    ["télévision", "media_player"]
+    ["thermostat test", "climate"],
+    ["le téléviseur", "media_player"]
   ],
   "areas": ["salon"],
   "floors": [],
   "cases": [
     {
-      "sentence": "allume toutes les lumières",
+      "sentence": "allume-moi lampe test",
       "expected_intent": "HassTurnOn",
-      "expected_slots": {"name": "all", "domain": "light"}
+      "expected_slots": {"name": "lampe test", "domain": "light"}
     },
     {
       "sentence": "éteins le sapin",
       "expected_intent": "HassTurnOff"
     },
     {
-      "sentence": "quelle température fait-il dans le salon",
+      "sentence": "quelle température lit thermostat test",
       "expected_intent": "HassClimateGetTemperature"
     },
     {
-      "sentence": "coupe le son de la télévision",
-      "expected_intent": "HassMediaPlayerMute"
+      "sentence": "coupe le son sur le téléviseur",
+      "expected_intent": "HassMediaPlayerMute",
+      "expected_slots": {"name": "le téléviseur", "domain": "media_player"}
     }
   ]
 }

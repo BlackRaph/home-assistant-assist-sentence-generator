@@ -8,10 +8,15 @@
 - L'inventaire observé comprend notamment 35 `light`, 120 `switch`,
   288 `sensor`, 2 `climate`, 101 `media_player`, 4 `script`, 65 `scene`
   et 11 zones. Une entité visible n'est pas nécessairement exposée à Assist.
-- L'exposition effective n'est pas fournie par les outils disponibles. Le
-  fichier actif, les autres fichiers personnalisés et les intentions
-  configurées ne sont pas accessibles : l'export local n'est pas une copie
-  vérifiée de la configuration active.
+- L'interface Assist affiche 330 entités exposées et l'activation de
+  l'exposition automatique des nouvelles entités compatibles. Ce nombre ne
+  constitue pas un inventaire vérifié utilisable par le générateur.
+- L'éditeur Home Assistant montre le fichier actif
+  `custom_sentences/fr/assist_fr_be.yaml` ; son identité complète avec
+  l'export local n'a pas été vérifiée. Le dossier `custom_sentences/fr`
+  affichait un fichier lors de la consultation.
+- L'assistant « Assistant local complet » utilise l'agent Home Assistant,
+  faster-whisper pour la transcription et Piper pour la synthèse vocale.
 - Le module existant est une bibliothèque de propositions fournies par
   l'hôte, pas un générateur autonome à partir de l'installation. Il ne
   contrôle pas les phrases natives ni les cibles réelles.
@@ -67,23 +72,32 @@ certifient pas les autres intentions ou leurs slots.
 La collecte d'un inventaire complet de l'installation, la validation complète
 des intentions et des slots, la détection exhaustive d'ambiguïtés et un
 nouvel export réel sûr ne sont pas encore disponibles. En particulier,
-l'exposition inconnue interdit ici
-la production de commandes ciblées conformes au choix de l'utilisateur.
+les expositions individuelles et la nature des cibles n'ont pas encore été
+vérifiées complètement pour produire des commandes ciblées conformes au choix
+de l'utilisateur.
 Aucun fichier actif n'a été remplacé, rechargé ou testé par action.
 
-## Phrases à tester sans action
+## Phrases testées sans action
 
-| Phrase | Attendu | Vérification |
+Tests avec `conversation/agent/homeassistant/debug`, langue `fr`, sans
+identifiant de satellite ni appareil. Ce débogage ne lance pas d'action ;
+ses cibles prédites ne prouvent pas le résultat d'une exécution.
+
+| Phrase | Attendu | Débogage sur l'instance |
 | --- | --- | --- |
-| Quelle température fait-il dans le salon | `HassClimateGetTemperature` | Aucune correspondance hors ligne avec le contexte synthétique ; non vérifié sur l'instance |
-| Allume salon | `HassTurnOn`, cible éclairage autorisée | Candidats multiples hors ligne ; cible réelle non vérifiée |
-| Éteins le sapin | `HassTurnOff` | Correspondance native hors ligne avec un nom synthétique ; cible réelle non vérifiée |
-| Coupe le son de la télévision | `HassMediaPlayerMute` | Correspondance native hors ligne avec un nom synthétique ; lecteur réel non vérifié |
+| Quelle température fait-il dans le salon | `HassClimateGetTemperature` | Aucune correspondance retournée |
+| Éteins le sapin | `HassTurnOff` | Correspondance native ; le débogueur prédit une cible de domaine `switch`, non autorisée par le générateur |
+| Coupe le son de la télévision | `HassMediaPlayerMute` | Intention native approchée, mais nom non résolu et `match: false` |
+| Allume toutes les lumières | `HassTurnOn` | Correspondance personnalisée, `name: all`, domaine `light` ; aucune cible explicite retournée par le débogueur |
+| Mets en pause | `HassMediaPause` | Intention native approchée, nom non résolu et `match: false` |
+| Monte le son | `HassSetVolumeRelative` | Intention native approchée, `volume_step: up`, mais `match: false` ; motif à vérifier |
+| Quelle heure est-il | `HassGetCurrentTime` | Correspondance native |
 
-Core 2026.12.1 propose la commande WebSocket de débogage non exécutante
-`conversation/agent/homeassistant/debug`, mais elle n'est pas exposée par
-les outils MCP disponibles. Une reconnaissance hors ligne et une réponse
-de débogage ne prouvent pas la réussite d'une action.
+Le test réel du sapin illustre que les phrases natives peuvent déjà cibler
+un interrupteur, indépendamment des restrictions du générateur. Aucune
+conclusion sur l'autorisation ou la sécurité de cet interrupteur n'en découle.
+Le test hors ligne « allume salon » a produit plusieurs candidats ; le
+choix et les cibles réels restent à vérifier.
 
 ## Sources
 

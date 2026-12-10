@@ -17,11 +17,20 @@ Use [README.md](README.md) for the complete workflow and limitations.
 - Select rooms and domains before processing. Never process excluded items.
 - Prefer verified native intents, names, aliases, areas, and exposure status.
   Do not infer Assist exposure from MCP visibility.
-- Exclude locks, alarms, and other sensitive actions by default.
+- Treat every `switch` as unsafe and exclude it from generated commands,
+  regardless of exposure or an asserted safe effect.
+- Exclude locks, alarms, scenes with unverified effects, and other sensitive
+  actions by default.
+- Require a fixed safe domain before exporting `HassTurnOn`/`HassTurnOff`;
+  reject `switch` and `scene`, and restrict light/fan controls to their own
+  domains.
 - Do not replace or remove existing sentences without explicit confirmation.
   Treat an incomplete inventory as unable to prove obsolescence.
 - Preserve manual changes and report conflicts instead of silently choosing a
   generated result.
+- Keep generic domain-level sentence drafts separate from entity-specific
+  candidates; a generic `{name}` slot does not prove Assist exposure or unique
+  target resolution.
 - Export only native `custom_sentences/<language>/` YAML. Never overwrite an
   existing file without an explicit reviewed decision.
 - Provide targeted backup, `homeassistant.check_config`, Conversation reload,
