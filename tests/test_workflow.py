@@ -95,6 +95,53 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertFalse(revision.removal_candidates)
 
+    def test_removals_require_an_explicitly_complete_inventory(self):
+        existing = [SentenceProposal("HassTurnOn", ("allume",))]
+
+        incomplete = compare_proposals(existing, [])
+        self.assertFalse(incomplete.inventory_complete)
+        self.assertFalse(incomplete.removal_candidates)
+
+        complete = compare_proposals(existing, [], inventory_complete=True)
+        self.assertTrue(complete.inventory_complete)
+        self.assertEqual(complete.removal_candidates, tuple(existing))
+
+    def test_slot_changes_are_reviewed_and_rendered(self):
+        old = [
+            SentenceProposal(
+                "HassTurnOn",
+                ("allume {name}",),
+                slots={"domain": "light"},
+            )
+        ]
+        new = [
+            SentenceProposal(
+                "HassTurnOn",
+                ("allume {name}",),
+                slots={"domain": "switch"},
+            )
+        ]
+
+        revision = compare_proposals(old, new)
+        self.assertEqual(len(revision.changed), 1)
+        report = render_revision(revision)
+        self.assertIn("slots={'domain': 'light'}", report)
+        self.assertIn("slots={'domain': 'switch'}", report)
+
+    def test_sentence_slots_require_valid_names_and_values(self):
+        with self.assertRaises(WorkflowError):
+            SentenceProposal(
+                "HassTurnOn",
+                ("allume {name}",),
+                slots={"invalid slot": "light"},
+            )
+        with self.assertRaises(WorkflowError):
+            SentenceProposal(
+                "HassTurnOn",
+                ("allume {name}",),
+                slots={"domain": ""},
+            )
+
     def test_native_export_does_not_overwrite(self):
         proposals = [SentenceProposal("HassTurnOn", ("allume la lumière",))]
         with tempfile.TemporaryDirectory() as directory:
@@ -104,6 +151,27 @@ class WorkflowTests(unittest.TestCase):
             validate_export(destination, language="fr")
             with self.assertRaises(WorkflowError):
                 export_sentences(root, "fr", proposals)
+
+    def test_native_export_preserves_distinct_static_slot_blocks(self):
+        proposals = [
+            SentenceProposal(
+                "HassTurnOn",
+                ("allume {name}",),
+                slots={"domain": "light"},
+            ),
+            SentenceProposal(
+                "HassTurnOn",
+                ("active la scène {name}",),
+                slots={"domain": "scene"},
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            destination = export_sentences(Path(directory), "fr", proposals)
+            content = destination.read_text(encoding="utf-8")
+            self.assertEqual(content.count("      - sentences:"), 2)
+            self.assertIn('        slots:\n          domain: "light"', content)
+            self.assertIn('        slots:\n          domain: "scene"', content)
+            validate_export(destination, language="fr")
 
     def test_yaml_escaping_preserves_quotes_and_newlines(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -221,6 +289,48 @@ class WorkflowTests(unittest.TestCase):
                 language="fr",
                 variant="fr-BE",
                 inventory=[{"entity_id": "light.bedroom"}],
+            )
+
+    def test_generation_review_digest_covers_existing_sentence_slots(self):
+        existing = SentenceProposal(
+            "HassTurnOn",
+            ("allume {name}",),
+            slots={"domain": "light"},
+        )
+        reviewed_payload = {
+            "language": "fr",
+            "variant": "fr-BE",
+            "inventory": ({"entity_id": "light.kitchen"},),
+            "existing": [
+                {
+                    "intent": "HassTurnOn",
+                    "sentences": ("allume {name}",),
+                    "source": "generated",
+                    "sensitive": False,
+                    "slots": {"domain": "light"},
+                    "lists": [],
+                }
+            ],
+            "native_intents": (),
+            "sensitive_actions_allowed": False,
+        }
+        gate = PrivacyGate("approved provider")
+        gate.inspect(reviewed_payload)
+        gate.approve(reviewed=True)
+
+        with self.assertRaises(WorkflowError):
+            build_generation_request(
+                gate=gate,
+                language="fr",
+                variant="fr-BE",
+                inventory=[{"entity_id": "light.kitchen"}],
+                existing=[
+                    SentenceProposal(
+                        "HassTurnOn",
+                        existing.sentences,
+                        slots={"domain": "switch"},
+                    )
+                ],
             )
 
     def test_host_generator_is_bounded_by_request_and_output_guards(self):

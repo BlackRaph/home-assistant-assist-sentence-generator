@@ -15,8 +15,8 @@ format.
 | Scope selection | Implemented and tested |
 | LLM contract and payload control | Implemented and tested |
 | Review, conflicts, removals, and traceability | Implemented and tested |
-| Native YAML export, slots, and restoration | Implemented and tested |
-| Synthetic tests | 20 passing |
+| Native YAML export, static slots, reviewed lists, and restoration | Implemented and tested |
+| Synthetic tests | 25 passing |
 | MCP/LLM documentation | Implemented |
 | Standalone project | Separate from the NetAlertX repository |
 | License | MIT |
@@ -88,9 +88,10 @@ Completed local validation:
 - YAML with quotes, line breaks, and slot lists.
 - Unverified language.
 - Additions, retained sentences, changes, and duplicates.
+- Static slot changes and domain-constrained native YAML blocks.
 - Refusal to remove sentences.
 - Manual conflicts.
-- Incomplete inventory.
+- Incomplete inventory defaults to removal-safe behavior.
 - Anonymization and restoration within sentences.
 - Payload immutability.
 - Sensitive actions and unauthorized `intent_script` targets.

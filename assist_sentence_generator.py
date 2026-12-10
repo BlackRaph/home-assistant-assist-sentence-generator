@@ -237,6 +237,20 @@ class SentenceProposal:
     source: str = "generated"
     sensitive: bool = False
     lists: tuple[SentenceList, ...] = ()
+    slots: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slots, Mapping):
+            raise WorkflowError("Sentence slots must be a mapping")
+        slots = dict(self.slots)
+        if any(
+            not isinstance(name, str) or not INTENT_RE.fullmatch(name)
+            for name in slots
+        ):
+            raise WorkflowError("Sentence slot names must be valid identifiers")
+        if any(not isinstance(value, str) or not value for value in slots.values()):
+            raise WorkflowError("Sentence slot values must be non-empty strings")
+        object.__setattr__(self, "slots", MappingProxyType(dict(sorted(slots.items()))))
 
 
 @dataclass(frozen=True)
@@ -325,14 +339,14 @@ class Revision:
     changed: tuple[tuple[SentenceProposal, SentenceProposal], ...]
     removal_candidates: tuple[SentenceProposal, ...]
     conflicts: tuple[str, ...] = ()
-    inventory_complete: bool = True
+    inventory_complete: bool = False
 
 
 def compare_proposals(
     existing: Iterable[SentenceProposal],
     proposed: Iterable[SentenceProposal],
     *,
-    inventory_complete: bool = True,
+    inventory_complete: bool = False,
 ) -> Revision:
     old_groups = _group_proposals(existing)
     new_groups = _group_proposals(proposed)
@@ -393,6 +407,7 @@ def _proposal_signature(proposal: SentenceProposal) -> tuple[Any, ...]:
     return (
         proposal.sentences,
         proposal.sensitive,
+        tuple(proposal.slots.items()),
         tuple(
             (sentence_list.name, sentence_list.values)
             for sentence_list in proposal.lists
@@ -427,23 +442,19 @@ def render_revision(revision: Revision) -> str:
         f"inventory_complete: {str(revision.inventory_complete).lower()}",
         "added:",
     ]
-    lines.extend(
-        f"- {item.intent}: {', '.join(item.sentences)}" for item in revision.added
-    )
+    lines.extend(f"- {_render_proposal(item)}" for item in revision.added)
     lines.append("kept:")
-    lines.extend(
-        f"- {item.intent}: {', '.join(item.sentences)}" for item in revision.kept
-    )
+    lines.extend(f"- {_render_proposal(item)}" for item in revision.kept)
     lines.append("changed:")
-    lines.extend(
-        f"- {old.intent}: {old.sentences} -> {new.sentences}"
-        for old, new in revision.changed
-    )
+    for old, new in revision.changed:
+        old_slots = f" slots={dict(old.slots)}" if old.slots else ""
+        new_slots = f" slots={dict(new.slots)}" if new.slots else ""
+        lines.append(
+            f"- {old.intent}: {old.sentences}{old_slots} -> "
+            f"{new.sentences}{new_slots}"
+        )
     lines.append("removal_candidates:")
-    lines.extend(
-        f"- {item.intent}: {', '.join(item.sentences)}"
-        for item in revision.removal_candidates
-    )
+    lines.extend(f"- {_render_proposal(item)}" for item in revision.removal_candidates)
     lines.append("conflicts:")
     lines.extend(f"- {intent}" for intent in revision.conflicts)
     if revision.removal_candidates or revision.changed:
@@ -451,6 +462,11 @@ def render_revision(revision: Revision) -> str:
     else:
         lines.append("confirmation_required: false")
     return "\n".join(lines) + "\n"
+
+
+def _render_proposal(proposal: SentenceProposal) -> str:
+    slots = f" slots={dict(proposal.slots)}" if proposal.slots else ""
+    return f"{proposal.intent}: {', '.join(proposal.sentences)}{slots}"
 
 
 def export_sentences(
@@ -474,7 +490,7 @@ def export_sentences(
     destination = output_dir / "custom_sentences" / language / filename
     if destination.exists() and not overwrite:
         raise WorkflowError(f"Refusing to overwrite existing export: {destination}")
-    grouped: dict[str, list[str]] = {}
+    grouped: dict[str, dict[tuple[tuple[str, str], ...], list[str]]] = {}
     lists: dict[str, SentenceList] = {}
     for proposal in proposals:
         if not INTENT_RE.fullmatch(proposal.intent):
@@ -483,7 +499,10 @@ def export_sentences(
             raise WorkflowError(f"Sensitive action excluded by default: {proposal.intent}")
         if not proposal.sentences:
             raise WorkflowError(f"Proposal has no sentences: {proposal.intent}")
-        grouped.setdefault(proposal.intent, []).extend(proposal.sentences)
+        slot_key = tuple(proposal.slots.items())
+        grouped.setdefault(proposal.intent, {}).setdefault(slot_key, []).extend(
+            proposal.sentences
+        )
         for sentence_list in proposal.lists:
             if not INTENT_RE.fullmatch(sentence_list.name):
                 raise WorkflowError(f"Invalid sentence list name: {sentence_list.name}")
@@ -492,9 +511,15 @@ def export_sentences(
             lists[sentence_list.name] = sentence_list
     lines = [f"language: {language}", "intents:"]
     for intent in sorted(grouped):
-        lines.extend([f"  {intent}:", "    data:", "      - sentences:"])
-        for sentence in grouped[intent]:
-            lines.append(f"          - {_yaml_string(sentence)}")
+        lines.extend([f"  {intent}:", "    data:"])
+        for slot_key in sorted(grouped[intent]):
+            lines.append("      - sentences:")
+            for sentence in grouped[intent][slot_key]:
+                lines.append(f"          - {_yaml_string(sentence)}")
+            if slot_key:
+                lines.append("        slots:")
+                for name, value in slot_key:
+                    lines.append(f"          {name}: {_yaml_string(value)}")
     if lists:
         lines.append("lists:")
         for name in sorted(lists):
@@ -577,6 +602,7 @@ def _proposal_payload(proposal: SentenceProposal) -> dict[str, Any]:
         "sentences": proposal.sentences,
         "source": proposal.source,
         "sensitive": proposal.sensitive,
+        "slots": dict(proposal.slots),
         "lists": [
             {"name": sentence_list.name, "values": sentence_list.values}
             for sentence_list in proposal.lists

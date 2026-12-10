@@ -8,7 +8,8 @@ command or executed an action.
 | First export | Covered with synthetic proposals and non-overwrite check | Run `homeassistant.check_config`, reload Conversation, then test text in Assist |
 | Refresh with refused removal | Covered by `compare_proposals` and `approve_destructive_changes` | Review the generated diff against the target file |
 | Manual conflict | Covered; export is blocked | Resolve the conflict manually and repeat validation |
-| Incomplete inventory | Covered; no removals are produced | Obtain a complete authorized inventory or keep existing sentences |
+| Incomplete inventory | Covered; completeness defaults to false and no removals are produced unless explicitly marked complete | Obtain a complete authorized inventory before setting `inventory_complete=True` |
+| Static slot constraints | Covered; export keeps different slot mappings in separate native intent data blocks, and refresh detects slot changes | Verify that Assist resolves the intended domain and exposed entities |
 | Secret detection | Covered by `PrivacyGate` | Confirm the reviewed payload contains no private data |
 | Local anonymization | Covered with reversible synthetic values | Keep correspondence outside public exports |
 | Native intent preference | Prefer native intents, but their availability is not asserted by synthetic tests | Verify exact intent, entity, area, alias, and slot behavior in Assist |

@@ -31,13 +31,22 @@ from assist_sentence_generator import SentenceProposal, export_sentences
 export_sentences(
     Path("export"),
     "fr",
-    [SentenceProposal("HassTurnOn", ("allume la lumière",))],
+    [
+        SentenceProposal(
+            "HassTurnOn",
+            ("allume {name}",),
+            slots={"domain": "light"},
+        )
+    ],
 )
 ```
 
 The output is native Home Assistant YAML under
 `custom_sentences/<language>/`. Existing files are never overwritten unless
-`overwrite=True` is explicitly supplied after review.
+`overwrite=True` is explicitly supplied after review. Fixed `slots` are
+preserved in separate data blocks, so a sentence can constrain an intent to
+a domain without merging it with less restricted sentences for the same
+intent.
 
 ## LLM adapter contract
 
@@ -71,7 +80,9 @@ variant does not change the native directory name.
 4. Compare proposals with `compare_proposals`.
 5. Review `render_revision`, resolve manual conflicts, and explicitly confirm
    every replacement/removal.
-   An incomplete inventory never produces removals.
+   Inventory completeness defaults to false; set `inventory_complete=True`
+   only when the reviewed inventory is known to be complete. An incomplete
+   inventory never produces removals.
 6. Export to a new directory and inspect the diff.
 7. Make a targeted backup, copy the file to `config/custom_sentences/<lang>/`,
    run `homeassistant.check_config`, then reload Conversation.
@@ -83,9 +94,10 @@ risks that must be shown before transmission. `save_correspondence` can store
 the reversible mapping as JSON, but the caller must place it in a private
 location excluded from version control.
 
-`SentenceList` supports reviewed slot lists using Home Assistant's native
-`lists:` format. List values must come from the approved inventory; the
-module does not infer aliases or Assist exposure.
+`SentenceProposal.slots` supports reviewed fixed slot constraints such as
+`domain: light`. `SentenceList` supports reviewed slot lists using Home
+Assistant's native `lists:` format. List values must come from the approved
+inventory; the module does not infer aliases or Assist exposure.
 
 Use `diagnose_recognition` to distinguish a missing speech transcript from a
 transcript that Assist did not recognize. A successful configuration check or
@@ -119,7 +131,7 @@ sequence and the currently unavailable Home Assistant operations.
 | Scoped inventory and traceability | Implemented and tested |
 | LLM proposal boundary | Implemented as a host adapter contract |
 | Native YAML export, slots, backup/restore instructions | Implemented and tested |
-| Synthetic refresh, conflict, incomplete-inventory and recognition tests | Implemented; 20 tests pass |
+| Synthetic refresh, conflict, incomplete-inventory and recognition tests | Implemented; 25 tests pass |
 | MCP inventory | Read-only checks performed, but complete inventory is unavailable |
 | Assist exposure and real sentence recognition | Not exposed by available MCP tools |
 | Voice test and real action test | Must be performed separately by the user |
