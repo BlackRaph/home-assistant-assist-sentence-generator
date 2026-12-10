@@ -22,7 +22,10 @@ destination, and risks.
 
 ## Usage
 
-The module is intentionally dependency-free:
+Install the module and its YAML parser with `python -m pip install -e .`.
+For the optional offline grammar audit, use `python -m pip install -e ".[audit]"`.
+The audit extra pins the packages used by Home Assistant Core 2026.12.1;
+it is not a compatibility guarantee for other versions.
 
 ```python
 from pathlib import Path
@@ -43,7 +46,8 @@ export_sentences(
 
 The output is native Home Assistant YAML under
 `custom_sentences/<language>/`. Existing files are never overwritten unless
-`overwrite=True` is explicitly supplied after review. Fixed `slots` are
+`overwrite=True` is explicitly supplied after review. Overwriting creates
+an adjacent `.bak` file and refuses to replace an existing backup. Fixed `slots` are
 preserved in separate data blocks, so a sentence can constrain an intent to
 a domain without merging it with less restricted sentences for the same
 intent.
@@ -63,6 +67,53 @@ adapter cannot alter the reviewed data in place.
 `generate_proposals` accepts that host-provided adapter explicitly and checks
 its output. No provider SDK, MCP transport, or network credential is embedded
 in this repository; the VS Code/Copilot host must supply the adapter.
+
+`generate_french_candidates` also proposes a small, deterministic set for
+lights, selected switches, sensors, compatible thermostats and media players.
+It requires a complete inventory with verified Assist names for every entity;
+each candidate additionally needs verified exposure, a non-sensitive effect,
+a verified native intent and, when relevant, verified capabilities. Areas,
+floors and other entity names are checked for exact name collisions. Switches
+must be selected explicitly for each call. Exclusions are returned with
+reasons. These are **review-only previews**: semantic collisions, live
+resolution and execution are not established, and the exporter refuses
+candidate proposals directly.
+
+For example, after a trusted host has supplied a complete verified inventory:
+
+```python
+from assist_sentence_generator import (
+    candidate_test_cases, choose_exposed_switches, generate_french_candidates,
+    render_recognition_report, run_offline_recognition_tests,
+)
+
+selected = choose_exposed_switches(inventory)
+batch = generate_french_candidates(
+    inventory,
+    inventory_complete=True,
+    verified_intents=loaded_native_intents,
+    selected_switches=selected,
+    area_names=verified_area_names,
+    floor_names=verified_floor_names,
+)
+results = run_offline_recognition_tests(
+    candidate_test_cases(batch.candidates),
+    candidates=batch.candidates,
+    name_contexts=verified_exposed_name_domains,
+    areas=verified_area_names,
+    floors=verified_floor_names,
+)
+print(render_recognition_report(results))
+```
+
+The host must supply all variables above from authoritative, reviewed
+sources. Every inventory item needs `entity_id`, `domain`, `assist_names`
+(including aliases) and `assist_names_verified`; candidate targets additionally
+need `exposed: True` and `sensitive: False`. Thermostats and media players
+also require `capabilities_verified: True` and a `capabilities` list. All
+area and floor names and aliases must be provided for collision checking.
+Do not set `inventory_complete=True` when any of these facts is unknown.
+The inventory and report may contain private names and should remain local.
 
 The first supported variant is Belgian French (`fr-BE`); Home Assistant's
 native path uses the language code `fr`.
@@ -99,10 +150,29 @@ location excluded from version control.
 Assistant's native `lists:` format. List values must come from the approved
 inventory; the module does not infer aliases or Assist exposure.
 
-Use `diagnose_recognition` to distinguish a missing speech transcript from a
-transcript that Assist did not recognize. A successful configuration check or
-reload does not prove recognition. `recognize_text` only performs exact
-synthetic matching against proposals; it never invokes Home Assistant.
+`validate_export` parses YAML and checks basic structure and duplicate keys.
+`audit_french_grammar` optionally parses templates with Hassil, compares
+identical templates with the installed French catalog and checks the
+documented Core 2026.12.1 slots for the intents in the existing export. It
+reports missing slots, unknown lists, invalid fixed values and group/switch
+risks. Other slot schemas are explicitly unverified. It does not prove that
+handlers are loaded, every slot is valid, exposure is known, or semantically
+overlapping sentences do not exist. Its findings include these limitations.
+
+`run_offline_recognition_tests` compares French native grammar with an
+optional custom export and `render_recognition_report` produces a
+phrase/intent/result table. Provide `name_contexts` as `(name, domain)`
+pairs to exercise native templates that require entity-domain context.
+Pass review-only `candidates` directly to test them in memory without exporting.
+Results are offline candidates, not Home Assistant's ranked live results;
+they omit some runtime metadata and cannot prove that a target is safe.
+
+Use `diagnose_recognition` with the reported speech and transcript to identify
+a nonempty mistranscription. Optional expected intent, target and execution
+observations distinguish later failures; missing observations are not proof
+of success. A successful configuration check or reload does not prove
+recognition. `recognize_text` only performs exact synthetic matching against
+proposals; it never invokes Home Assistant.
 
 ## Validation
 
@@ -111,6 +181,8 @@ Run:
 ```text
 python -m unittest discover -s tests -v
 ```
+
+Install the `audit` extra before running the complete suite.
 
 The tests use synthetic data and cover privacy rejection, local
 anonymization/restoration, scope selection, refresh refusal, incomplete
@@ -131,7 +203,7 @@ sequence and the currently unavailable Home Assistant operations.
 | Scoped inventory and traceability | Implemented and tested |
 | LLM proposal boundary | Implemented as a host adapter contract |
 | Native YAML export, slots, backup/restore instructions | Implemented and tested |
-| Synthetic refresh, conflict, incomplete-inventory and recognition tests | Implemented; 25 tests pass |
+| Synthetic refresh, conflict, incomplete-inventory and recognition tests | Implemented with the audit extra |
 | MCP inventory | Read-only checks performed, but complete inventory is unavailable |
 | Assist exposure and real sentence recognition | Not exposed by available MCP tools |
 | Voice test and real action test | Must be performed separately by the user |
@@ -144,6 +216,12 @@ The last rows are not treated as successful results. See
 - MCP capabilities and Assist exposure are not inferred from entity
   visibility. Exposure must be verified by an authorized means and is never
   changed automatically.
+- `choose_exposed_switches` offers individual, all or no selection with an
+  empty default. It excludes unknown or unexposed switches and does not
+  itself authorize a target or generate commands. The library does not collect
+  a complete installation, and its candidate generator does not certify
+  targeting or resolve semantic collisions. Review actual targets and the
+  active configuration before using any candidate.
 - Native intents are preferred, but this module does not claim that a
   particular intent or slot is available on a user's Home Assistant version.
 - `intent_script` generation is outside the default path. Targets must be

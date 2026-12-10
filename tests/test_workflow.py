@@ -4,18 +4,25 @@ from pathlib import Path
 
 from assist_sentence_generator import (
     PrivacyGate,
+    RecognitionCase,
     SentenceList,
     SentenceProposal,
     WorkflowError,
     anonymize,
+    audit_french_grammar,
+    candidate_test_cases,
+    choose_exposed_switches,
     approve_destructive_changes,
     build_generation_request,
     compare_proposals,
     diagnose_recognition,
     export_sentences,
+    generate_french_candidates,
     generate_proposals,
     recognize_text,
     render_revision,
+    render_recognition_report,
+    run_offline_recognition_tests,
     restore,
     save_correspondence,
     select_inventory,
@@ -54,6 +61,100 @@ class WorkflowTests(unittest.TestCase):
             "light.kitchen",
         )
 
+    def test_switch_selection_is_explicit_and_excludes_unknown_exposure(self):
+        inventory = [
+            {"entity_id": "switch.a", "domain": "switch", "name": "A", "exposed": True},
+            {"entity_id": "switch.b", "domain": "switch", "name": "B", "exposed": True},
+            {"entity_id": "switch.c", "domain": "switch", "name": "C"},
+        ]
+        def choose(*answers):
+            replies = iter(answers)
+            return choose_exposed_switches(
+                inventory, input_fn=lambda _: next(replies), output_fn=lambda _: None
+            )
+        self.assertEqual(choose(""), ())
+        self.assertEqual(choose("all"), ("switch.a", "switch.b"))
+        self.assertEqual(choose("individual", "y", "n"), ("switch.a",))
+        with self.assertRaises(WorkflowError):
+            choose("individual", "maybe")
+
+    def test_candidate_generation_is_exposure_and_switch_bounded(self):
+        inventory = [
+            {"entity_id": "light.a", "domain": "light", "assist_names": ["lampe bureau"],
+             "assist_names_verified": True, "exposed": True, "sensitive": False},
+            {"entity_id": "switch.a", "domain": "switch", "assist_names": ["prise aquarium"],
+             "assist_names_verified": True, "exposed": True, "sensitive": False},
+            {"entity_id": "sensor.a", "domain": "sensor", "assist_names": ["température"],
+             "assist_names_verified": True, "sensitive": False},
+            {"entity_id": "climate.a", "domain": "climate", "assist_names": ["chauffage"],
+             "assist_names_verified": True, "exposed": True, "sensitive": False,
+             "capabilities_verified": True, "capabilities": ["target_temperature"]},
+        ]
+        intents = {"HassTurnOn", "HassTurnOff", "HassClimateSetTemperature"}
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True, verified_intents=intents,
+            area_names=(), floor_names=(),
+        )
+        self.assertEqual({candidate.entity_id for candidate in batch.candidates},
+                         {"light.a", "climate.a"})
+        self.assertTrue(any(entity_id == "sensor.a" for entity_id, _ in batch.excluded))
+        selected = generate_french_candidates(
+            inventory, inventory_complete=True, verified_intents=intents,
+            selected_switches=["switch.a"], area_names=(), floor_names=(),
+        )
+        self.assertIn("switch.a", {candidate.entity_id for candidate in selected.candidates})
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(WorkflowError):
+                export_sentences(Path(directory), "fr", [selected.candidates[0].proposal])
+        with self.assertRaises(WorkflowError):
+            generate_french_candidates(inventory, inventory_complete=False, verified_intents=intents,
+                                       area_names=(), floor_names=())
+        with self.assertRaises(WorkflowError):
+            generate_french_candidates(inventory, inventory_complete=True, verified_intents=intents)
+
+    def test_candidates_block_name_collisions_and_unknown_capabilities(self):
+        inventory = [
+            {"entity_id": "light.a", "domain": "light", "assist_names": ["salon"],
+             "assist_names_verified": True, "exposed": True, "sensitive": False},
+            {"entity_id": "switch.a", "domain": "switch", "assist_names": ["Salon"],
+             "assist_names_verified": True, "exposed": False, "sensitive": False},
+            {"entity_id": "media_player.a", "domain": "media_player",
+             "assist_names": ["télé"], "assist_names_verified": True,
+             "exposed": True, "sensitive": False},
+        ]
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True,
+            verified_intents={"HassTurnOn", "HassTurnOff"}, area_names=(), floor_names=(),
+        )
+        self.assertFalse(batch.candidates)
+        self.assertTrue(any(entity_id == "light.a" and "Ambiguous" in reason
+                            for entity_id, reason in batch.excluded))
+        self.assertTrue(any(entity_id == "media_player.a" and "Capabilities" in reason
+                            for entity_id, reason in batch.excluded))
+        with self.assertRaises(WorkflowError):
+            generate_french_candidates(
+                inventory, inventory_complete=True,
+                verified_intents={"HassTurnOn"}, selected_switches=["switch.a"],
+                area_names=(), floor_names=(),
+            )
+
+    def test_candidate_tests_run_in_memory_without_exporting(self):
+        inventory = [{
+            "entity_id": "climate.a", "domain": "climate",
+            "assist_names": ["thermostat test"], "assist_names_verified": True,
+            "exposed": True, "sensitive": False,
+            "capabilities_verified": True, "capabilities": ["target_temperature"],
+        }]
+        batch = generate_french_candidates(
+            inventory, inventory_complete=True,
+            verified_intents={"HassClimateSetTemperature"}, area_names=(), floor_names=(),
+        )
+        cases = candidate_test_cases(batch.candidates)
+        self.assertEqual(len(cases), 1)
+        self.assertIn("20 degrés", cases[0].sentence)
+        results = run_offline_recognition_tests(cases, candidates=batch.candidates)
+        self.assertEqual(results[0].result, "matched_offline")
+
     def test_refresh_refuses_removal_and_manual_conflict(self):
         old = [SentenceProposal("HassTurnOn", ("allume la cuisine",), source="manual")]
         new = [SentenceProposal("HassTurnOn", ("éclaire la cuisine",), source="manual")]
@@ -88,12 +189,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(revision.changed), 1)
 
     def test_incomplete_inventory_has_no_removal(self):
+        old = SentenceProposal("HassTurnOn", ("allume",))
         revision = compare_proposals(
-            [SentenceProposal("HassTurnOn", ("allume",))],
+            [old],
             [],
             inventory_complete=False,
         )
         self.assertFalse(revision.removal_candidates)
+        self.assertEqual(revision.kept, (old,))
 
     def test_removals_require_an_explicitly_complete_inventory(self):
         existing = [SentenceProposal("HassTurnOn", ("allume",))]
@@ -152,6 +255,21 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(WorkflowError):
                 export_sentences(root, "fr", proposals)
 
+    def test_overwrite_creates_backup_and_refuses_to_replace_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = [SentenceProposal("HassTurnOn", ("allume",))]
+            new = [SentenceProposal("HassTurnOff", ("éteins",))]
+            destination = export_sentences(root, "fr", original)
+            previous = destination.read_bytes()
+            export_sentences(root, "fr", new, overwrite=True)
+            backup = destination.with_name(destination.name + ".bak")
+            self.assertEqual(backup.read_bytes(), previous)
+            current = destination.read_bytes()
+            with self.assertRaises(FileExistsError):
+                export_sentences(root, "fr", original, overwrite=True)
+            self.assertEqual(destination.read_bytes(), current)
+
     def test_native_export_preserves_distinct_static_slot_blocks(self):
         proposals = [
             SentenceProposal(
@@ -207,11 +325,171 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(WorkflowError):
                 validate_export(invalid, language="fr")
             invalid.write_text(
-                'language: fr\nintents:\n  HassTurnOn:\n    data:\n      - sentences:\n          - "allume"\nlists:\n  name:\n    values:\n      - in: "salon"\n',
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n      - sentences:\n          - "allume"\nlists:\n  name:\n    values:\n      - out: "salon"\n',
                 encoding="utf-8",
             )
             with self.assertRaises(WorkflowError):
                 validate_export(invalid, language="fr")
+
+    def test_export_validation_accepts_list_entry_with_only_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lists.yaml"
+            path.write_text(
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n'
+                '      - sentences:\n          - "allume {name}"\n'
+                'lists:\n  name:\n    values:\n      - in: "salon"\n',
+                encoding="utf-8",
+            )
+            validate_export(path, language="fr")
+
+    def test_export_validation_rejects_duplicate_and_invalid_yaml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            invalid = Path(directory) / "invalid.yaml"
+            invalid.write_text("language: fr\nintents: {}\nintents: {}\n", encoding="utf-8")
+            with self.assertRaises(WorkflowError):
+                validate_export(invalid, language="fr")
+            invalid.write_text("language: fr\nintents: [\n", encoding="utf-8")
+            with self.assertRaises(WorkflowError):
+                validate_export(invalid, language="fr")
+
+    def test_french_grammar_audit_reports_invalid_templates_and_missing_slots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [
+                    SentenceProposal("HassClimateSetTemperature", (
+                        "mets {name} à température",
+                        "mets {name} à {missing:temperature}",
+                        "mets (la température",
+                    )),
+                    SentenceProposal("HassTurnOn", ("allume {name}",)),
+                    SentenceProposal("HassTurnOff", ("allume {name}",)),
+                ],
+            )
+            findings = audit_french_grammar(path)
+            codes = {finding.code for finding in findings}
+            self.assertTrue({"missing_slot", "unknown_list", "syntax", "duplicate"} <= codes)
+
+    def test_french_grammar_audit_checks_fixed_slot_types_and_domains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [
+                    SentenceProposal("HassFanSetSpeed", ("règle {name}",),
+                                     slots={"domain": "light", "percentage": "200"}),
+                    SentenceProposal("HassClimateSetTemperature", ("mets {name}",),
+                                     slots={"temperature": "froid", "unexpected": "x"}),
+                ],
+            )
+            findings = audit_french_grammar(path)
+            invalid = [finding for finding in findings if finding.code == "invalid_fixed_slot"]
+            self.assertEqual(len(invalid), 3)
+            self.assertTrue(any(finding.code == "unrecognized_slot" for finding in findings))
+
+    def test_french_grammar_audit_detects_missing_and_cyclic_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.yaml"
+            path.write_text(
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n'
+                '      - sentences:\n          - "<missing> {name}"\n'
+                '          - "<cycle_a> {name}"\n'
+                'expansion_rules:\n  cycle_a: "<cycle_b>"\n'
+                '  cycle_b: "<cycle_a>"\n',
+                encoding="utf-8",
+            )
+            findings = audit_french_grammar(path)
+            self.assertTrue({"unknown_rule", "cyclic_rule"} <= {item.code for item in findings})
+
+    def test_expansion_rule_validation_and_analysis_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rules.yaml"
+            prefix = (
+                'language: fr\nintents:\n  HassTurnOn:\n    data:\n'
+                '      - sentences:\n          - "<r0> {name}"\n'
+            )
+            path.write_text(prefix + "expansion_rules:\n  r0: 5\n", encoding="utf-8")
+            with self.assertRaises(WorkflowError):
+                validate_export(path, language="fr")
+            rules = "".join(f'  r{i}: "<r{i + 1}> <r{i + 1}>"\n' for i in range(16))
+            path.write_text(prefix + "expansion_rules:\n" + rules + '  r16: "x"\n',
+                            encoding="utf-8")
+            findings = audit_french_grammar(path)
+            self.assertTrue(any(finding.code == "incomplete_audit" for finding in findings))
+
+    def test_offline_recognition_reports_ambiguity_without_executing_actions(self):
+        results = run_offline_recognition_tests(
+            [
+                RecognitionCase("allume salon", "HassTurnOn"),
+                RecognitionCase("phrase inventée introuvable", "HassTurnOn"),
+            ],
+            names=["salon"], areas=["salon"], floors=["salon"],
+        )
+        self.assertEqual(results[0].result, "ambiguous")
+        self.assertIn('"area": "salon"', " ".join(results[0].obtained))
+        self.assertIn('"floor": "salon"', " ".join(results[0].obtained))
+        self.assertEqual(results[1].result, "unmatched")
+        self.assertIn("ambiguous", render_recognition_report(results))
+
+    def test_offline_recognition_checks_expected_fixed_slots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [SentenceProposal(
+                    "HassTurnOn", ("phrase test unique ici",),
+                    slots={"name": "lampe test", "domain": "light"},
+                )],
+            )
+            cases = [
+                RecognitionCase("phrase test unique ici", "HassTurnOn", {"domain": "light"}),
+                RecognitionCase("phrase test unique ici", "HassTurnOn", {"domain": "switch"}),
+                RecognitionCase("phrase test unique ici", "HassTurnOff"),
+            ]
+            results = run_offline_recognition_tests(cases, export_path=path)
+            self.assertEqual(
+                [result.result for result in results],
+                ["matched_offline", "wrong_slots", "wrong_intent"],
+            )
+
+    def test_offline_recognition_provides_native_entity_domain_context(self):
+        case = RecognitionCase("allume lampe test", "HassTurnOn", {"name": "lampe test"})
+        result = run_offline_recognition_tests(
+            [case], name_contexts=[("lampe test", "light")]
+        )[0]
+        self.assertEqual(result.result, "matched_offline")
+
+    def test_offline_recognition_reports_native_duplicate_without_slot_difference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [SentenceProposal(
+                    "HassTurnOn", ("allume lampe test",),
+                    slots={"name": "lampe test"},
+                )],
+            )
+            result = run_offline_recognition_tests(
+                [RecognitionCase("allume lampe test", "HassTurnOn")],
+                export_path=path, name_contexts=[("lampe test", "light")],
+            )[0]
+            self.assertEqual(result.result, "duplicate_native")
+            self.assertIn("custom", result.obtained[0])
+            self.assertIn("native", result.obtained[0])
+
+    def test_offline_global_light_command_reports_the_fixed_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_sentences(
+                Path(directory), "fr",
+                [SentenceProposal(
+                    "HassTurnOn", ("allume toutes les lumières",),
+                    slots={"name": "all", "domain": "light"},
+                )],
+            )
+            result = run_offline_recognition_tests(
+                [RecognitionCase("allume toutes les lumières", "HassTurnOn",
+                                 {"name": "all", "domain": "light"})],
+                export_path=path,
+            )[0]
+            self.assertEqual(result.result, "matched_offline")
+            self.assertIn('"name": "all"', result.obtained[0])
 
     def test_export_supports_reviewed_slot_lists(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -398,6 +676,24 @@ class WorkflowTests(unittest.TestCase):
     def test_diagnostics_distinguish_transcription_and_recognition(self):
         self.assertTrue(diagnose_recognition(transcript=None, recognized_intent=None).startswith("transcription"))
         self.assertTrue(diagnose_recognition(transcript="allume", recognized_intent=None).startswith("recognition"))
+
+    def test_diagnostics_distinguish_bad_transcript_target_and_execution(self):
+        self.assertTrue(diagnose_recognition(
+            spoken_text="Éteins le sapin", transcript="Est un sapin",
+            recognized_intent=None,
+        ).startswith("transcription_failure"))
+        self.assertTrue(diagnose_recognition(
+            spoken_text="Éteins le sapin", transcript="Éteins le sapin",
+            recognized_intent=None,
+        ).startswith("recognition_failure"))
+        self.assertTrue(diagnose_recognition(
+            transcript="éteins la lumière", recognized_intent="HassTurnOff",
+            target_matches=False,
+        ).startswith("targeting_failure"))
+        self.assertTrue(diagnose_recognition(
+            transcript="éteins la lumière", recognized_intent="HassTurnOff",
+            target_matches=True, action_succeeded=False,
+        ).startswith("execution_failure"))
 
     def test_synthetic_text_recognition_never_executes_actions(self):
         proposals = [

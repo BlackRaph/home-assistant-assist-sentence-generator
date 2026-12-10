@@ -14,8 +14,12 @@ command or executed an action.
 | Local anonymization | Covered with reversible synthetic values | Keep correspondence outside public exports |
 | Native intent preference | Prefer native intents, but their availability is not asserted by synthetic tests | Verify exact intent, entity, area, alias, and slot behavior in Assist |
 | Assist exposure | Not verified by this project; never inferred from entity visibility | Verify exposure through an authorized HA mechanism |
-| Transcription failure | Classified when no transcript exists | Inspect the speech-to-text pipeline |
+| Transcription failure | Classified when no transcript exists or supplied speech differs from it | Inspect the speech-to-text pipeline |
 | Recognition failure | Classified when transcript has no intent; exact synthetic matching is tested locally without actions | Test the exact text in Assist |
+| Target or execution failure | Classified when independently observed outcomes are supplied | Check targets and action outcome separately |
+| YAML and offline grammar | YAML parser and optional version-pinned Hassil template audit | Does not establish live handlers, exposure, target safety or all semantic conflicts |
+| Offline phrase report | Hassil runs native and optional custom grammar with supplied name/domain contexts; ambiguous candidates are reported | Verify live ranking, exposure, selected target and action separately |
+| Candidate generation | Synthetic complete inventories exercise explicit switches, exposure, capabilities and name collisions; candidates cannot be exported directly | Collect and verify real exposure and names, then review live targets and semantic conflicts |
 | Sensitive action | Blocked by default | Require separate explicit opt-in and safe test target |
 | Voice behavior | Not tested | Perform a separate agreed voice test; no action is implied by text success |
 

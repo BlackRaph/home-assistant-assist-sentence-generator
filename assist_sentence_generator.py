@@ -9,10 +9,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import hashlib
+from importlib.metadata import version
+import itertools
+import math
+import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol
+
+import yaml
 
 
 class WorkflowError(ValueError):
@@ -211,6 +219,60 @@ def select_inventory(
     return selected
 
 
+def choose_exposed_switches(
+    inventory: Iterable[Mapping[str, Any]],
+    *,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> tuple[str, ...]:
+    """Select switches for review; selection does not authorize an export."""
+
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    excluded = 0
+    for item in inventory:
+        if item.get("domain") != "switch":
+            continue
+        entity_id = item.get("entity_id")
+        if not isinstance(entity_id, str) or not ENTITY_ID_RE.fullmatch(entity_id) or not entity_id.startswith("switch."):
+            raise WorkflowError("A switch has an invalid entity_id")
+        if entity_id in seen:
+            raise WorkflowError(f"Duplicate switch in inventory: {entity_id}")
+        seen.add(entity_id)
+        if item.get("exposed") is not True:
+            excluded += 1
+            continue
+        name = item.get("name")
+        if name is not None and not isinstance(name, str):
+            raise WorkflowError(f"Invalid switch name: {entity_id}")
+        candidates.append((entity_id, name or entity_id))
+    candidates.sort()
+    if excluded:
+        output_fn(f"{excluded} switch(es) excluded: exposure is false or unknown.")
+    if not candidates:
+        output_fn("No switches with verified Assist exposure are available.")
+        return ()
+    output_fn("Select exposed switches for review; no command is created or executed.")
+    for entity_id, name in candidates:
+        output_fn(f"- {name} ({entity_id})")
+    choice = input_fn("Select [none/all/individual] (default none): ").strip().casefold()
+    if choice in {"", "none"}:
+        return ()
+    if choice == "all":
+        return tuple(entity_id for entity_id, _ in candidates)
+    if choice != "individual":
+        raise WorkflowError(f"Invalid switch selection: {choice}")
+    selected: list[str] = []
+    for entity_id, name in candidates:
+        answer = input_fn(f"Select {name} ({entity_id})? [y/N]: ").strip().casefold()
+        if answer in {"", "n", "no"}:
+            continue
+        if answer not in {"y", "yes"}:
+            raise WorkflowError(f"Invalid response for {entity_id}: {answer}")
+        selected.append(entity_id)
+    return tuple(selected)
+
+
 @dataclass(frozen=True)
 class SentenceList:
     """A reviewed Home Assistant sentence list used by a slot."""
@@ -251,6 +313,159 @@ class SentenceProposal:
         if any(not isinstance(value, str) or not value for value in slots.values()):
             raise WorkflowError("Sentence slot values must be non-empty strings")
         object.__setattr__(self, "slots", MappingProxyType(dict(sorted(slots.items()))))
+
+
+@dataclass(frozen=True)
+class SentenceCandidate:
+    entity_id: str
+    proposal: SentenceProposal
+
+
+@dataclass(frozen=True)
+class CandidateBatch:
+    candidates: tuple[SentenceCandidate, ...]
+    excluded: tuple[tuple[str, str], ...]
+
+
+def generate_french_candidates(
+    inventory: Iterable[Mapping[str, Any]],
+    *,
+    inventory_complete: bool,
+    verified_intents: Iterable[str],
+    selected_switches: Iterable[str] = (),
+    area_names: Iterable[str] | None = None,
+    floor_names: Iterable[str] | None = None,
+) -> CandidateBatch:
+    """Create review-only candidates, not a deployment-ready sentence set.
+
+    The complete inventory must include verified Assist names for all entities,
+    including unexposed entities, to make conservative collision checks possible.
+    """
+
+    if inventory_complete is not True:
+        raise WorkflowError("A complete inventory is required for candidate collision checks")
+    if area_names is None or floor_names is None:
+        raise WorkflowError("Complete area and floor names are required for collision checks")
+    items = tuple(inventory)
+    intents = set(verified_intents)
+    selected = set(selected_switches)
+    entities: dict[str, Mapping[str, Any]] = {}
+    name_owners: dict[str, set[str]] = {}
+
+    def normalized(name: str) -> str:
+        return " ".join(name.casefold().split())
+
+    for kind, names in (("area", area_names), ("floor", floor_names)):
+        for name in names:
+            if not isinstance(name, str) or not name.strip():
+                raise WorkflowError(f"Invalid {kind} name")
+            name_owners.setdefault(normalized(name), set()).add(kind)
+    for item in items:
+        entity_id, domain = item.get("entity_id"), item.get("domain")
+        if (
+            not isinstance(entity_id, str)
+            or not ENTITY_ID_RE.fullmatch(entity_id)
+            or not isinstance(domain, str)
+            or entity_id.partition(".")[0] != domain
+        ):
+            raise WorkflowError("Inventory entity_id and domain must agree")
+        if entity_id in entities:
+            raise WorkflowError(f"Duplicate entity in inventory: {entity_id}")
+        names = item.get("assist_names")
+        if (
+            item.get("assist_names_verified") is not True
+            or not isinstance(names, (list, tuple))
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+        ):
+            raise WorkflowError(f"Assist names are incomplete or unverified: {entity_id}")
+        entities[entity_id] = item
+        for name in names:
+            name_owners.setdefault(normalized(name), set()).add(entity_id)
+    for entity_id in selected:
+        item = entities.get(entity_id)
+        if (
+            item is None
+            or item["domain"] != "switch"
+            or item.get("exposed") is not True
+            or item.get("sensitive") is not False
+        ):
+            raise WorkflowError(f"Selected switch is unavailable or not verified safe: {entity_id}")
+
+    candidates: list[SentenceCandidate] = []
+    excluded: list[tuple[str, str]] = []
+    for entity_id, item in sorted(entities.items()):
+        domain = item["domain"]
+        if domain not in {"light", "switch", "sensor", "climate", "media_player"}:
+            continue
+        if item.get("exposed") is not True:
+            excluded.append((entity_id, "Assist exposure is false or unknown"))
+            continue
+        if item.get("sensitive") is not False:
+            excluded.append((entity_id, "Sensitive effect is true or unknown"))
+            continue
+        if domain == "switch" and entity_id not in selected:
+            excluded.append((entity_id, "Switch was not explicitly selected"))
+            continue
+        names = item["assist_names"]
+        if not names:
+            excluded.append((entity_id, "No verified Assist name"))
+            continue
+        name = names[0]
+        if (
+            normalized(name) == "all"
+            or len(name_owners[normalized(name)]) != 1
+            or re.search(r"[\\()\[\]{}<>]", name)
+        ):
+            excluded.append((entity_id, "Ambiguous or unsupported Assist name"))
+            continue
+
+        specs: list[tuple[str, str, dict[str, str]]] = []
+        if domain in {"light", "switch"}:
+            slots = {"name": name, "domain": domain}
+            specs = [
+                ("HassTurnOn", f"mets {name} en route", slots),
+                ("HassTurnOff", f"coupe {name}", slots),
+            ]
+        elif domain == "sensor":
+            specs = [(
+                "HassGetState", f"quelle est la valeur de {name}",
+                {"name": name, "domain": domain},
+            )]
+        else:
+            capabilities = item.get("capabilities")
+            if (
+                item.get("capabilities_verified") is not True
+                or not isinstance(capabilities, (list, tuple))
+                or any(not isinstance(capability, str) for capability in capabilities)
+            ):
+                excluded.append((entity_id, "Capabilities are incomplete or unverified"))
+                continue
+            if domain == "climate" and "target_temperature" in capabilities:
+                specs.append((
+                    "HassClimateSetTemperature", f"mets {name} à {{temperature}} degrés",
+                    {"name": name},
+                ))
+            if domain == "media_player":
+                if "pause" in capabilities:
+                    specs.append(("HassMediaPause", f"mets {name} en pause", {"name": name}))
+                if "volume_mute" in capabilities:
+                    specs.append(("HassMediaPlayerMute", f"coupe le son de {name}", {"name": name}))
+                if "volume_step" in capabilities:
+                    specs.append((
+                        "HassSetVolumeRelative", f"monte le son de {name}",
+                        {"name": name, "volume_step": "up"},
+                    ))
+            if not specs:
+                excluded.append((entity_id, "No verified supported capability"))
+                continue
+        for intent, sentence, slots in specs:
+            if intent not in intents:
+                excluded.append((entity_id, f"Intent is not verified: {intent}"))
+                continue
+            candidates.append(SentenceCandidate(
+                entity_id, SentenceProposal(intent, (sentence,), source="candidate", slots=slots)
+            ))
+    return CandidateBatch(tuple(candidates), tuple(excluded))
 
 
 @dataclass(frozen=True)
@@ -369,6 +584,8 @@ def compare_proposals(
         if not new_items:
             if inventory_complete:
                 removals.extend(old_items)
+            else:
+                kept.extend(old_items)
             continue
         for index in range(max(len(old_items), len(new_items))):
             old_item = old_items[index] if index < len(old_items) else None
@@ -378,6 +595,8 @@ def compare_proposals(
             elif new_item is None:
                 if inventory_complete:
                     removals.append(old_item)
+                else:
+                    kept.append(old_item)
             elif _proposal_signature(old_item) == _proposal_signature(new_item):
                 kept.append(new_item)
             else:
@@ -495,6 +714,8 @@ def export_sentences(
     for proposal in proposals:
         if not INTENT_RE.fullmatch(proposal.intent):
             raise WorkflowError(f"Invalid Home Assistant intent name: {proposal.intent}")
+        if proposal.source == "candidate":
+            raise WorkflowError("Review-only candidates cannot be exported directly")
         if proposal.sensitive:
             raise WorkflowError(f"Sensitive action excluded by default: {proposal.intent}")
         if not proposal.sentences:
@@ -532,49 +753,544 @@ def export_sentences(
                     ]
                 )
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    if destination.exists():
+        backup = destination.with_name(destination.name + ".bak")
+        with destination.open("rb") as source, backup.open("xb") as target:
+            shutil.copyfileobj(source, target)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write("\n".join(lines) + "\n")
+        if overwrite:
+            os.replace(temporary_path, destination)
+        else:
+            with temporary_path.open("rb") as source, destination.open("xb") as target:
+                shutil.copyfileobj(source, target)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     return destination
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        mapping: dict = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in mapping
+            except TypeError as error:
+                raise WorkflowError("YAML mapping keys must be hashable") from error
+            if duplicate:
+                raise WorkflowError(f"Duplicate YAML key: {key}")
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
 def validate_export(path: Path, *, language: str) -> None:
-    """Perform dependency-free structural checks on an exported sentence file."""
+    """Parse YAML and check the structure used by custom sentence exports."""
 
     if not path.is_file():
         raise WorkflowError(f"Export file does not exist: {path}")
-    content = path.read_text(encoding="utf-8")
-    if "\t" in content:
-        raise WorkflowError("Export must not contain YAML tabs")
-    expected_header = f"language: {language}\nintents:\n"
-    if not content.startswith(expected_header):
-        raise WorkflowError("Export must start with language and intents")
-    if "    data:\n      - sentences:\n" not in content:
-        raise WorkflowError("Export contains no native sentence data blocks")
-    sentence_lines = [
-        line for line in content.splitlines() if line.startswith("          - ")
+    try:
+        content = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    except yaml.YAMLError as error:
+        raise WorkflowError(f"Invalid YAML: {error}") from error
+    if not isinstance(content, dict) or content.get("language") != language:
+        raise WorkflowError("Export language is missing or incorrect")
+
+    def validate_rules(container: Mapping[str, Any], location: str) -> None:
+        rules = container.get("expansion_rules", {})
+        if not isinstance(rules, dict) or any(
+            not isinstance(key, str) or not key.strip()
+            or not isinstance(value, str) or not value.strip()
+            for key, value in rules.items()
+        ):
+            raise WorkflowError(f"Invalid expansion rules: {location}")
+
+    validate_rules(content, "root")
+    intents = content.get("intents")
+    if not isinstance(intents, dict) or not intents:
+        raise WorkflowError("Export contains no intents")
+    for name, intent_data in intents.items():
+        if not isinstance(name, str) or not INTENT_RE.fullmatch(name):
+            raise WorkflowError(f"Invalid intent name: {name}")
+        if not isinstance(intent_data, dict) or not isinstance(intent_data.get("data"), list) or not intent_data["data"]:
+            raise WorkflowError(f"Intent has no data blocks: {name}")
+        for block in intent_data["data"]:
+            if not isinstance(block, dict):
+                raise WorkflowError(f"Invalid data block: {name}")
+            validate_rules(block, name)
+            sentences = block.get("sentences")
+            if not isinstance(sentences, list) or not sentences or any(
+                not isinstance(sentence, str) or not sentence.strip()
+                for sentence in sentences
+            ):
+                raise WorkflowError(f"Invalid sentences: {name}")
+            if "slots" in block and not isinstance(block["slots"], dict):
+                raise WorkflowError(f"Invalid slots: {name}")
+            if "slots" in block and any(
+                not isinstance(slot, str) or not INTENT_RE.fullmatch(slot)
+                for slot in block["slots"]
+            ):
+                raise WorkflowError(f"Invalid slot name: {name}")
+    lists = content.get("lists", {})
+    if not isinstance(lists, dict):
+        raise WorkflowError("Sentence lists must be a mapping")
+    for name, value in lists.items():
+        if not isinstance(value, dict):
+            raise WorkflowError(f"Invalid sentence list: {name}")
+        if "values" in value:
+            values = value["values"]
+            if not isinstance(values, list) or not values:
+                raise WorkflowError(f"Empty sentence list: {name}")
+            for entry in values:
+                if isinstance(entry, dict) and (
+                    not isinstance(entry.get("in"), str) or not entry["in"].strip()
+                ):
+                    raise WorkflowError(f"List mapping requires a nonempty in value: {name}")
+                if not isinstance(entry, (str, dict)):
+                    raise WorkflowError(f"Invalid sentence list entry: {name}")
+        elif "range" in value:
+            range_value = value["range"]
+            if not isinstance(range_value, dict) or "from" not in range_value or "to" not in range_value:
+                raise WorkflowError(f"Sentence range requires from and to: {name}")
+        elif "range" not in value and value.get("wildcard") is not True:
+            raise WorkflowError(f"Sentence list has no values, range, or wildcard: {name}")
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    code: str
+    intent: str
+    sentence: str
+    detail: str
+
+
+_TARGET_SLOTS = frozenset({"name", "area", "floor"})
+_PREFERENCE_SLOTS = frozenset({"preferred_area_id", "preferred_floor_id"})
+_SERVICE_SLOTS = _TARGET_SLOTS | _PREFERENCE_SLOTS | {"domain"}
+_MEDIA_SLOTS = _SERVICE_SLOTS | {"device_class"}
+_HANDLER_SLOTS_2026_12_1: dict[str, tuple[frozenset[str], frozenset[str], bool]] = {
+    "HassTurnOn": (_SERVICE_SLOTS | {"device_class"}, frozenset(), True),
+    "HassTurnOff": (_SERVICE_SLOTS | {"device_class"}, frozenset(), True),
+    "HassLightSet": (_SERVICE_SLOTS | {"brightness", "color", "temperature"}, frozenset(), True),
+    "HassGetState": (_SERVICE_SLOTS | {"device_class", "state"}, frozenset(), True),
+    "HassClimateGetTemperature": (_TARGET_SLOTS | _PREFERENCE_SLOTS, frozenset(), False),
+    "HassClimateSetTemperature": (_TARGET_SLOTS | _PREFERENCE_SLOTS | {"temperature"}, frozenset({"temperature"}), False),
+    "HassFanSetSpeed": (_SERVICE_SLOTS | {"percentage"}, frozenset({"percentage"}), True),
+    "HassMediaPause": (_MEDIA_SLOTS, frozenset(), True),
+    "HassMediaUnpause": (_MEDIA_SLOTS, frozenset(), True),
+    "HassMediaNext": (_MEDIA_SLOTS, frozenset(), True),
+    "HassMediaPrevious": (_MEDIA_SLOTS, frozenset(), True),
+    "HassMediaPlayerMute": (_MEDIA_SLOTS | {"is_volume_muted"}, frozenset(), True),
+    "HassMediaPlayerUnmute": (_MEDIA_SLOTS | {"is_volume_muted"}, frozenset(), True),
+    "HassSetVolume": (_MEDIA_SLOTS | {"volume_level"}, frozenset({"volume_level"}), True),
+    "HassSetVolumeRelative": (_TARGET_SLOTS | _PREFERENCE_SLOTS | {"volume_step"}, frozenset({"volume_step"}), False),
+    "HassVacuumStart": (_SERVICE_SLOTS, frozenset(), True),
+    "HassVacuumReturnToBase": (_SERVICE_SLOTS, frozenset(), True),
+    "HassListAddItem": (frozenset({"name", "item"}), frozenset({"name", "item"}), False),
+    "HassListCompleteItem": (frozenset({"name", "item"}), frozenset({"name", "item"}), False),
+    "HassListRemoveItem": (frozenset({"name", "item"}), frozenset({"name", "item"}), False),
+}
+
+
+def _fixed_slot_valid(intent: str, slot: str, value: Any) -> bool:
+    if slot in {"name", "area", "floor", "item"}:
+        return isinstance(value, str) and bool(value.strip())
+    if slot == "domain":
+        values = value if isinstance(value, list) else [value]
+        if not values or not all(isinstance(item, str) and item for item in values):
+            return False
+        if intent == "HassLightSet":
+            required_domain = "light"
+        elif intent == "HassFanSetSpeed":
+            required_domain = "fan"
+        elif intent in {"HassVacuumStart", "HassVacuumReturnToBase"}:
+            required_domain = "vacuum"
+        elif intent in {
+            "HassMediaPause", "HassMediaUnpause", "HassMediaNext",
+            "HassMediaPrevious", "HassMediaPlayerMute", "HassMediaPlayerUnmute",
+            "HassSetVolume",
+        }:
+            required_domain = "media_player"
+        else:
+            required_domain = None
+        return required_domain is None or all(item == required_domain for item in values)
+    if slot == "volume_step" and value in ("up", "down"):
+        return True
+    numeric_slots = {"temperature", "brightness", "percentage", "volume_level", "volume_step"}
+    if slot not in numeric_slots:
+        return True
+    if slot == "temperature" and intent == "HassLightSet":
+        minimum, maximum = 1, None
+    elif slot in {"brightness", "percentage", "volume_level"}:
+        minimum, maximum = 0, 100
+    elif slot == "volume_step":
+        minimum, maximum = -100, 100
+    else:
+        minimum, maximum = None, None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(number):
+        return False
+    is_integer = slot != "temperature" or intent == "HassLightSet"
+    if is_integer and (
+        not number.is_integer()
+        or (isinstance(value, str) and not re.fullmatch(r"[+-]?\d+", value.strip()))
+    ):
+        return False
+    return (minimum is None or number >= minimum) and (maximum is None or number <= maximum)
+
+
+def audit_french_grammar(path: Path) -> tuple[AuditFinding, ...]:
+    """Audit templates against the installed French catalog without running actions.
+
+    Catalog membership and grammar parsing do not prove an intent is loaded or
+    that Home Assistant will select the intended target.
+    """
+
+    try:
+        from hassil.expression import Group, ListReference, RuleReference
+        from hassil.intents import Intents
+        from hassil.parse_expression import parse_sentence
+        from hassil.parser import ParseError
+        from home_assistant_intents import get_intents
+    except ImportError as error:
+        raise WorkflowError("Install the audit extra to inspect Hassil grammar") from error
+
+    validate_export(path, language="fr")
+    document = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    native = get_intents("fr")
+    if native is None:
+        raise WorkflowError("The installed catalog does not contain French intents")
+    known_lists = set(native.get("lists", {})) | set(document.get("lists", {}))
+    known_lists.update(("name", "area", "floor"))
+    rule_sources = {
+        **native.get("expansion_rules", {}),
+        **document.get("expansion_rules", {}),
+    }
+    native_sentences = {
+        " ".join(sentence.casefold().split())
+        for intent in native["intents"].values()
+        for block in intent["data"]
+        for sentence in block["sentences"]
+    }
+    findings: list[AuditFinding] = [
+        AuditFinding(
+            "runtime_unverified", "", "",
+            "Offline parsing does not verify loaded handlers, exposure, targets or execution.",
+        ),
+        AuditFinding(
+            "overlap_unverified", "", "",
+            "Only identical templates are compared; semantic overlaps are not ruled out.",
+        ),
     ]
-    if not sentence_lines:
-        raise WorkflowError("Export contains no sentences")
-    for line in sentence_lines:
-        value = line.removeprefix("          - ")
-        if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
-            raise WorkflowError("Sentence values must be quoted YAML strings")
-    if "lists:" in content:
-        if "    values:\n" not in content:
-            raise WorkflowError("Sentence lists must contain values blocks")
-        list_lines = [
-            line for line in content.splitlines() if line.startswith("      - in: ")
-        ]
-        if not list_lines:
-            raise WorkflowError("Sentence lists contain no values")
-        for line in list_lines:
-            value = line.removeprefix("      - in: ")
-            if not (value.startswith('"') and value.endswith('"')):
-                raise WorkflowError("List inputs must be quoted YAML strings")
-        out_lines = [
-            line for line in content.splitlines() if line.startswith("        out: ")
-        ]
-        if len(out_lines) != len(list_lines):
-            raise WorkflowError("Each list input must have one output")
+    try:
+        Intents.from_dict(document)
+    except (ValueError, TypeError, KeyError, ParseError) as error:
+        findings.append(AuditFinding(
+            "invalid_hassil_structure", "", "",
+            f"Hassil cannot load the custom sentence data: {error}",
+        ))
+    rules = {}
+    for name, body in rule_sources.items():
+        try:
+            rules[name] = parse_sentence(body)
+        except ParseError as error:
+            findings.append(AuditFinding("syntax", "", f"<{name}>", str(error)))
+    schema_available = version("home-assistant-intents") == "2026.12.1"
+    if not schema_available:
+        findings.append(AuditFinding(
+            "schema_version_unverified", "", "",
+            "Slot schemas are documented only for Core 2026.12.1.",
+        ))
+    seen: dict[str, str] = {}
+    for intent, intent_data in document["intents"].items():
+        if intent not in native["intents"]:
+            findings.append(AuditFinding(
+                "intent_unverified", intent, "",
+                "Absent from the French native catalog; handler availability is unknown.",
+            ))
+        schema = _HANDLER_SLOTS_2026_12_1.get(intent) if schema_available else None
+        if schema is None:
+            findings.append(AuditFinding(
+                "slots_unverified", intent, "",
+                "No verified slot schema is available for this intent and version.",
+            ))
+        for block in intent_data["data"]:
+            fixed_slots = block.get("slots", {})
+            local_rule_sources = block.get("expansion_rules", {})
+            local_lists = block.get("lists", {})
+            if not isinstance(local_rule_sources, dict) or not isinstance(local_lists, dict):
+                raise WorkflowError(f"Invalid local rules or lists: {intent}")
+            block_rules = dict(rules)
+            for name, body in local_rule_sources.items():
+                try:
+                    block_rules[name] = parse_sentence(body)
+                except ParseError as error:
+                    findings.append(AuditFinding("syntax", intent, f"<{name}>", str(error)))
+                    block_rules.pop(name, None)
+            for sentence in block["sentences"]:
+                if intent in {"HassTurnOn", "HassTurnOff"}:
+                    if fixed_slots.get("domain") == "switch":
+                        findings.append(AuditFinding(
+                            "switch_authorization_unverified", intent, sentence,
+                            "A switch domain constraint does not authorize individual targets.",
+                        ))
+                    if fixed_slots.get("name") == "all":
+                        findings.append(AuditFinding(
+                            "group_scope_unverified", intent, sentence,
+                            "The all-target scope requires explicit review.",
+                        ))
+                normalized = " ".join(sentence.casefold().split())
+                if normalized in seen:
+                    findings.append(AuditFinding(
+                        "duplicate", intent, sentence,
+                        f"Same template also occurs in {seen[normalized]}.",
+                    ))
+                else:
+                    seen[normalized] = intent
+                if normalized in native_sentences:
+                    findings.append(AuditFinding(
+                        "native_duplicate", intent, sentence,
+                        "Identical template exists in the installed French catalog.",
+                    ))
+                try:
+                    parsed = parse_sentence(sentence)
+                except ParseError as error:
+                    findings.append(AuditFinding("syntax", intent, sentence, str(error)))
+                    continue
+                references = []
+                visits = 0
+                incomplete = False
+
+                def collect(expression: Any, stack: frozenset[str]) -> None:
+                    nonlocal visits, incomplete
+                    if incomplete:
+                        return
+                    visits += 1
+                    if visits > 10000 or len(stack) > 100:
+                        incomplete = True
+                        findings.append(AuditFinding(
+                            "incomplete_audit", intent, sentence,
+                            "Expansion rule analysis exceeded its safety limit.",
+                        ))
+                        return
+                    if isinstance(expression, ListReference):
+                        references.append(expression)
+                    elif isinstance(expression, Group):
+                        for item in expression.items:
+                            collect(item, stack)
+                    elif isinstance(expression, RuleReference):
+                        name = expression.rule_name
+                        if name not in block_rules:
+                            findings.append(AuditFinding(
+                                "unknown_rule", intent, sentence,
+                                f"Expansion rule {name!r} is not defined.",
+                            ))
+                        elif name in stack:
+                            findings.append(AuditFinding(
+                                "cyclic_rule", intent, sentence,
+                                f"Expansion rule {name!r} is recursive.",
+                            ))
+                        else:
+                            collect(block_rules[name].expression, stack | {name})
+
+                collect(parsed.expression, frozenset())
+                if incomplete:
+                    continue
+                for reference in references:
+                    if reference.list_name not in known_lists and reference.list_name not in local_lists and not reference.is_inline_range:
+                        findings.append(AuditFinding(
+                            "unknown_list", intent, sentence,
+                            f"List {reference.list_name!r} is not defined.",
+                        ))
+                if schema is not None:
+                    allowed, required, needs_target = schema
+                    slots = set(fixed_slots) | {reference.slot_name for reference in references}
+                    for missing in sorted(required - slots):
+                        findings.append(AuditFinding(
+                            "missing_slot", intent, sentence,
+                            f"The native handler requires {missing}.",
+                        ))
+                    if needs_target and not slots.intersection(_TARGET_SLOTS):
+                        findings.append(AuditFinding(
+                            "missing_target_slot", intent, sentence,
+                            "The native handler requires a name, area or floor.",
+                        ))
+                    for unknown in sorted(slots - allowed):
+                        findings.append(AuditFinding(
+                            "unrecognized_slot", intent, sentence,
+                            f"The handler does not use slot {unknown!r}.",
+                        ))
+                    for slot, value in fixed_slots.items():
+                        if slot in allowed and not _fixed_slot_valid(intent, slot, value):
+                            findings.append(AuditFinding(
+                                "invalid_fixed_slot", intent, sentence,
+                                f"The fixed value for {slot!r} is invalid.",
+                            ))
+    return tuple(findings)
+
+
+@dataclass(frozen=True)
+class RecognitionCase:
+    sentence: str
+    expected_intent: str
+    expected_slots: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RecognitionTestResult:
+    sentence: str
+    expected_intent: str
+    obtained: tuple[str, ...]
+    result: str
+    correction: str
+
+
+def run_offline_recognition_tests(
+    cases: Iterable[RecognitionCase],
+    *,
+    export_path: Path | None = None,
+    candidates: Iterable[SentenceCandidate] = (),
+    names: Iterable[str] = (),
+    name_contexts: Iterable[tuple[str, str]] = (),
+    areas: Iterable[str] = (),
+    floors: Iterable[str] = (),
+) -> tuple[RecognitionTestResult, ...]:
+    """Compare native and optional custom grammar without executing actions."""
+
+    try:
+        from hassil.expression import TextChunk
+        from hassil.intents import Intents, TextSlotList, TextSlotValue
+        from hassil.recognize import recognize_all
+        from hassil.util import merge_dict
+        from home_assistant_intents import get_intents
+    except ImportError as error:
+        raise WorkflowError("Install the audit extra to test Hassil recognition") from error
+
+    native = get_intents("fr")
+    if native is None:
+        raise WorkflowError("The installed catalog does not contain French intents")
+    if export_path is not None:
+        validate_export(export_path, language="fr")
+        custom = yaml.load(export_path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+        for intent in custom["intents"].values():
+            for block in intent["data"]:
+                metadata = block.get("metadata", {})
+                if not isinstance(metadata, dict):
+                    raise WorkflowError("Custom sentence metadata must be a mapping")
+                block["metadata"] = {**metadata, "_asg_audit_source": "custom"}
+        merge_dict(native, custom)
+    candidate_intents: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for candidate in candidates:
+        proposal = candidate.proposal
+        if proposal.source != "candidate" or proposal.lists:
+            raise WorkflowError("Offline candidates must be review-only and use native lists")
+        candidate_intents.setdefault(proposal.intent, {"data": []})["data"].append({
+            "sentences": list(proposal.sentences),
+            "slots": dict(proposal.slots),
+            "metadata": {"_asg_audit_source": "candidate"},
+        })
+    if candidate_intents:
+        merge_dict(native, {"intents": candidate_intents})
+    intents = Intents.from_dict(native)
+    slot_lists = {
+        key: TextSlotList.from_strings(values, allow_template=False, name=key)
+        for key, values in (("name", names), ("area", areas), ("floor", floors))
+    }
+    for name, domain in name_contexts:
+        if not name.strip() or not re.fullmatch(r"[a-z0-9_]+", domain):
+            raise WorkflowError("Name contexts require a nonempty name and valid domain")
+        slot_lists["name"].values.append(
+            TextSlotValue(TextChunk(name), name, context={"domain": domain})
+        )
+    results: list[RecognitionTestResult] = []
+    for case in cases:
+        if not case.sentence.strip() or not INTENT_RE.fullmatch(case.expected_intent):
+            raise WorkflowError("A recognition test requires a sentence and valid expected intent")
+        matches = list(itertools.islice(
+            recognize_all(case.sentence, intents, slot_lists=slot_lists, language="fr"),
+            101,
+        ))
+        matched: dict[str, tuple[str, dict[str, Any], set[str]]] = {}
+        for match in matches[:100]:
+            slots = {key: value.value for key, value in match.entities.items()}
+            description = f"{match.intent.name} {json.dumps(slots, ensure_ascii=False, sort_keys=True)}"
+            source = (match.intent_metadata or {}).get("_asg_audit_source", "native")
+            if description not in matched:
+                matched[description] = (match.intent.name, slots, set())
+            matched[description][2].add(source)
+        obtained = tuple(sorted(
+            f"{description} [{', '.join(sorted(values[2]))}]"
+            for description, values in matched.items()
+        ))
+        if len(matches) > 100:
+            result, correction = "incomplete", "Too many matches; narrow the grammar and retest."
+        elif not matched:
+            result, correction = "unmatched", "Inspect native and custom grammar and supplied names."
+        elif len(matched) > 1:
+            result, correction = "ambiguous", "Review competing intents and slots with Home Assistant debug."
+        else:
+            intent, slots, sources = next(iter(matched.values()))
+            if intent != case.expected_intent:
+                result, correction = "wrong_intent", "Review the intent and competing templates."
+            elif any(slots.get(key) != value for key, value in case.expected_slots.items()):
+                result, correction = "wrong_slots", "Review the captured and fixed slots."
+            elif "native" in sources and ({"custom", "candidate"} & sources):
+                result, correction = "duplicate_native", "Review the native match before adding this sentence."
+            else:
+                result, correction = "matched_offline", "Verify live recognition and target separately."
+        results.append(RecognitionTestResult(
+            case.sentence, case.expected_intent, obtained, result, correction
+        ))
+    return tuple(results)
+
+
+def candidate_test_cases(candidates: Iterable[SentenceCandidate]) -> tuple[RecognitionCase, ...]:
+    """Create illustrative tests for the supported review-only candidates."""
+
+    cases: list[RecognitionCase] = []
+    for candidate in candidates:
+        proposal = candidate.proposal
+        if proposal.source != "candidate" or proposal.lists:
+            raise WorkflowError("Test generation requires review-only candidates")
+        for template in proposal.sentences:
+            expected_slots: dict[str, Any] = dict(proposal.slots)
+            sentence = template
+            if "{temperature}" in sentence:
+                sentence = sentence.replace("{temperature}", "20")
+                expected_slots["temperature"] = 20
+            if re.search(r"[{}\[\]<>|()]", sentence):
+                raise WorkflowError(f"No concrete test value for candidate template: {template}")
+            cases.append(RecognitionCase(sentence, proposal.intent, expected_slots))
+    return tuple(cases)
+
+
+def render_recognition_report(results: Iterable[RecognitionTestResult]) -> str:
+    """Render a review table; offline matches are not live Assist successes."""
+
+    def cell(text: str) -> str:
+        return text.replace("|", r"\|").replace("\n", " ")
+
+    lines = [
+        "| Phrase | Expected intent | Obtained | Result | Proposed correction |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for result in results:
+        values = (
+            result.sentence, result.expected_intent, "; ".join(result.obtained) or "-",
+            result.result, result.correction,
+        )
+        lines.append("| " + " | ".join(cell(value) for value in values) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def save_correspondence(path: Path, correspondence: Mapping[str, str]) -> None:
@@ -623,11 +1339,33 @@ This export does not install `intent_script` entries and never executes device a
 """
 
 
-def diagnose_recognition(*, transcript: str | None, recognized_intent: str | None) -> str:
+def diagnose_recognition(
+    *,
+    transcript: str | None,
+    recognized_intent: str | None,
+    spoken_text: str | None = None,
+    expected_intent: str | None = None,
+    target_matches: bool | None = None,
+    action_succeeded: bool | None = None,
+) -> str:
     if not transcript:
         return "transcription_failure: no transcript was provided; investigate the speech pipeline."
+    if spoken_text is not None:
+        def normalize(text: str) -> list[str]:
+            return re.findall(r"\w+", text.casefold())
+
+        if normalize(spoken_text) != normalize(transcript):
+            return "transcription_failure: transcript differs from the reported speech; investigate STT."
     if not recognized_intent:
-        return "recognition_failure: text exists but Assist did not match an intent."
+        return "recognition_failure: text exists but Assist did not match an intent; transcription fidelity may be unknown."
+    if expected_intent is not None and recognized_intent != expected_intent:
+        return "recognition_failure: Assist matched a different intent."
+    if target_matches is False:
+        return "targeting_failure: Assist selected an unexpected target."
+    if action_succeeded is False:
+        return "execution_failure: the recognized action failed."
+    if action_succeeded is True:
+        return "executed: action reported success; verify the target independently."
     return "recognized: Assist returned an intent; action execution was not tested."
 
 

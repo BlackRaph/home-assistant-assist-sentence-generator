@@ -7,7 +7,10 @@ name = "home-assistant-assist-sentence-generator"
 version = "0.1.0"
 description = "Privacy-first helpers for Home Assistant Assist sentence proposals"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["PyYAML>=6.0.2,<7"]
+
+[project.optional-dependencies]
+audit = ["hassil==3.13.1", "home-assistant-intents==2026.12.1"]
 
 [tool.setuptools]
 py-modules = ["assist_sentence_generator"]

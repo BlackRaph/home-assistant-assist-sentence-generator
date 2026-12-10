@@ -28,6 +28,14 @@ connecting tools to the pure Python workflow.
 
 - The adapter must not execute Home Assistant actions.
 - The adapter must not write Home Assistant configuration.
+- `generate_french_candidates` requires a complete registry, all area and
+  floor names and aliases, verified Assist names for every inventory item,
+  verified intent availability and per-target exposure. Unknown exposure or
+  sensitivity excludes that target. A complete inventory must not be claimed
+  if any collision-relevant names are unavailable.
+- A host may feed the current selection returned by `choose_exposed_switches`
+  into that generator. The returned candidates are previews, not authorized
+  exports. An offline match cannot establish actual targets or execution.
 - Sensitive actions remain disabled unless the user separately opts in and
   every target is authorized with `validate_intent_script`.
 - A failed, partial, or unavailable inventory must be marked incomplete.
@@ -37,7 +45,13 @@ connecting tools to the pure Python workflow.
 ## Current MCP limitation
 
 The available Home Assistant MCP tools provide read-only context and action
-metadata, but no generic conversation-text processing endpoint, no generic
+metadata, but no exposed non-executing conversation debug operation, no generic
 file-write endpoint, and no `homeassistant.check_config`/`conversation.reload`
 operation exposed to this workflow. The host must report those checks as
 unavailable rather than simulate them.
+
+Core 2026.12.1 itself provides the WebSocket command
+`conversation/agent/homeassistant/debug` for non-executing recognition of
+sentences. It is not exposed by the MCP tools available here. Even when
+available, it reports recognition and predicted targets, not execution
+success. Do not substitute `conversation/process`, which can execute actions.
